@@ -56,6 +56,11 @@ struct _GstInterPipeListenerPriv
    * on the listener's own listen-to string staying alive (which a concurrent
    * property set could free). */
   gchar *listen_to;
+  /* Which request to listen this entry belongs to. Attaching a listener calls
+   * into it, and what it calls can leave the registry or ask for another
+   * node on the same stack. A request that finds another number here, or no
+   * entry, has been overtaken and stops. See gst_inter_pipe_listen_node. */
+  guint64 request;
 };
 
 typedef struct _GstInterPipeNodePriv GstInterPipeNodePriv;
@@ -75,6 +80,9 @@ typedef gboolean (*GstInterPipeNotify) (GstInterPipeIListener * listener,
 /* Global mutexes for singletons */
 static GRecMutex listeners_mutex;
 static GMutex nodes_mutex;
+
+/* The last request number handed out. Protected by listeners_mutex. */
+static guint64 listener_requests = 0;
 
 static GHashTable *gst_inter_pipe_get_listeners ();
 static GHashTable *gst_inter_pipe_get_nodes ();
@@ -161,43 +169,77 @@ gst_inter_pipe_get_node (const gchar * node_name)
   return value;
 }
 
-/* Detach a listener from the node it is attached to, if any. The listener
- * stays registered. Call with the listeners lock held. */
+/* Take a listener off the node called node_name, whose name this consumes.
+ * Does nothing for a NULL name.
+ *
+ * Dropping the node can destroy it, and a node that is destroyed leaves the
+ * registry and runs whatever was waiting for that, all from inside this
+ * call. That code can take any listener out of the registry, this one
+ * included, so this works from the listener and the name alone and a caller
+ * looks its entry up again afterwards. Call with the listeners lock held. */
 static void
-gst_inter_pipe_detach_listener (GstInterPipeListenerPriv * listener_priv)
+gst_inter_pipe_detach_from_node (GstInterPipeIListener * listener,
+    gchar * node_name)
 {
   GstInterPipeINode *node;
 
-  if (!listener_priv->listen_to)
+  if (!node_name)
     return;
 
-  node = gst_inter_pipe_get_node (listener_priv->listen_to);
+  node = gst_inter_pipe_get_node (node_name);
   if (node) {
-    if (!gst_inter_pipe_inode_remove_listener (node, listener_priv->listener))
+    if (!gst_inter_pipe_inode_remove_listener (node, listener))
       GST_WARNING ("Node %s did not have the listener that is leaving it",
-          listener_priv->listen_to);
-    gst_object_unref (node);
+          node_name);
   } else {
     /* A node is only unreachable while it is still registered when it is
      * being destroyed. It drops its listener list with it and leaves the
      * registry from its finalize, so there is nothing to undo on the node. */
-    GST_INFO ("Node %s is going away, nothing to detach from",
-        listener_priv->listen_to);
+    GST_INFO ("Node %s is going away, nothing to detach from", node_name);
   }
 
-  g_free (listener_priv->listen_to);
-  listener_priv->listen_to = NULL;
+  g_free (node_name);
+  if (node)
+    gst_object_unref (node);
+}
+
+/* The listener's entry, if `request` is still the latest request to listen
+ * that was made for it. Call with the listeners lock held. */
+static GstInterPipeListenerPriv *
+gst_inter_pipe_listener_request (GstInterPipeIListener * listener,
+    guint64 request)
+{
+  GstInterPipeListenerPriv *listener_priv;
+
+  listener_priv =
+      g_hash_table_lookup (gst_inter_pipe_get_listeners (), listener);
+  if (listener_priv && listener_priv->request == request)
+    return listener_priv;
+
+  return NULL;
 }
 
 gboolean
 gst_inter_pipe_listen_node (GstInterPipeIListener * listener,
     const gchar * node_name)
 {
-  GstInterPipeINode *node;
+  return gst_inter_pipe_listen_node_full (listener, node_name, NULL);
+}
+
+gboolean
+gst_inter_pipe_listen_node_full (GstInterPipeIListener * listener,
+    const gchar * node_name, gboolean * overtaken)
+{
+  GstInterPipeINode *node = NULL;
   GstInterPipeListenerPriv *listener_priv;
   GHashTable *listeners;
   const gchar *listener_name;
-  gboolean priv_is_new = FALSE;
+  gboolean was_registered = TRUE;
+  gboolean added = FALSE;
+  guint64 request;
+
+  if (overtaken)
+    *overtaken = FALSE;
 
   g_return_val_if_fail (listener != NULL, FALSE);
   g_return_val_if_fail (node_name != NULL, FALSE);
@@ -212,14 +254,29 @@ gst_inter_pipe_listen_node (GstInterPipeIListener * listener,
   if (listener_priv) {
     if (!g_strcmp0 (listener_priv->listen_to, node_name))
       goto already_listen;
-
-    gst_inter_pipe_detach_listener (listener_priv);
   } else {
+    /* Registered before it is attached, so that a request to leave made
+     * while it is being attached finds an entry to take out. */
     listener_priv = g_new0 (GstInterPipeListenerPriv, 1);
     listener_priv->listener = listener;
     g_weak_ref_init (&listener_priv->ref, listener);
-    priv_is_new = TRUE;
+    g_hash_table_insert (listeners, listener, listener_priv);
+    was_registered = FALSE;
   }
+
+  /* Detaching and attaching both run code this function does not control:
+   * dropping the old node can destroy it, and the new node asks the listener
+   * for its caps, which queries the listener's peer. Either can end, on this
+   * stack, in the listener leaving the registry or listening to another
+   * node. The entry is not used across such a call. It is looked up again
+   * afterwards, and when it is gone or carries a later request, that request
+   * is the one that stands and this one stops without touching it. */
+  request = listener_priv->request = ++listener_requests;
+
+  gst_inter_pipe_detach_from_node (listener,
+      g_steal_pointer (&listener_priv->listen_to));
+  if (!gst_inter_pipe_listener_request (listener, request))
+    goto overtaken;
 
   GST_INFO ("Adding new listener %s to node %s", listener_name, node_name);
 
@@ -230,19 +287,21 @@ gst_inter_pipe_listen_node (GstInterPipeIListener * listener,
   if (node == NULL) {
     GST_INFO ("Node is not available yet, connecting later.");
   } else {
-    if (!gst_inter_pipe_inode_add_listener (node, listener))
+    added = gst_inter_pipe_inode_add_listener (node, listener);
+    listener_priv = gst_inter_pipe_listener_request (listener, request);
+    if (!listener_priv)
+      goto overtaken;
+    if (!added)
       goto add_failed;
     listener_priv->listen_to = g_strdup (node_name);
   }
-
-  if (priv_is_new)
-    g_hash_table_insert (listeners, listener, listener_priv);
 
   /* Only now: this can be the node's last reference, when its owner dropped
    * it while the listener was being attached. The node then leaves the
    * registry from inside this call, and it must find the listener there to
    * detach it. A listener that is registered as attached to a node that no
-   * longer exists does not attach to the next node of that name. */
+   * longer exists does not attach to the next node of that name. The entry
+   * is not used after this. */
   if (node)
     gst_object_unref (node);
 
@@ -255,16 +314,34 @@ already_listen:
     g_rec_mutex_unlock (&listeners_mutex);
     return TRUE;
   }
+overtaken:
+  {
+    GST_INFO ("Listener %s left or listened elsewhere while it was being "
+        "attached to node %s", listener_name, node_name);
+    if (added) {
+      /* The node holds the listener for this request. It keeps it only if
+       * the request that overtook this one attached it to the same node. */
+      listener_priv = g_hash_table_lookup (listeners, listener);
+      if (!listener_priv || g_strcmp0 (listener_priv->listen_to, node_name))
+        gst_inter_pipe_inode_remove_listener (node, listener);
+    }
+    if (overtaken)
+      *overtaken = TRUE;
+    if (node)
+      gst_object_unref (node);
+    g_rec_mutex_unlock (&listeners_mutex);
+    return FALSE;
+  }
 add_failed:
   {
     GST_WARNING ("Could not add listener %s to node %s", listener_name,
         node_name);
+    /* A listener that was not registered before this request is not left
+     * registered by its failure. One that was stays, attached to nothing. */
+    if (!was_registered)
+      g_hash_table_remove (listeners, listener);
     /* We reach here only from the branch that holds a node reference. */
     gst_object_unref (node);
-    /* A freshly allocated priv was never inserted into the table, so free it
-     * here. An existing priv is owned by the table and left in place. */
-    if (priv_is_new)
-      gst_inter_pipe_listener_priv_free (listener_priv);
     g_rec_mutex_unlock (&listeners_mutex);
     return FALSE;
   }
@@ -275,6 +352,7 @@ gst_inter_pipe_leave_node (GstInterPipeIListener * listener)
 {
   GHashTable *listeners;
   GstInterPipeListenerPriv *listener_priv;
+  gchar *node_name;
 
   g_return_val_if_fail (listener != NULL, FALSE);
 
@@ -291,9 +369,14 @@ gst_inter_pipe_leave_node (GstInterPipeIListener * listener)
   /* Leaving always takes the listener out of the registry, whatever state
    * its node is in. A listener that stayed behind because its node could not
    * be reached would be notified about every later node, including after the
-   * listener itself was freed. */
-  gst_inter_pipe_detach_listener (listener_priv);
+   * listener itself was freed.
+   *
+   * Out of the registry first, then off the node: taking it off the node can
+   * destroy the node, and nothing that runs then may find a listener that is
+   * halfway out. */
+  node_name = g_steal_pointer (&listener_priv->listen_to);
   g_hash_table_remove (listeners, listener);
+  gst_inter_pipe_detach_from_node (listener, node_name);
 
   g_rec_mutex_unlock (&listeners_mutex);
 

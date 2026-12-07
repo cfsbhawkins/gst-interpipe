@@ -474,6 +474,264 @@ GST_START_TEST (listener_follows_rebuilt_node)
 
 GST_END_TEST;
 
+#define OTHER_NODE_PIPELINE "appsrc ! interpipesink name=other async=false"
+
+static guint
+num_listeners_of (GstElement * node_pipeline, const gchar * node_name)
+{
+  GstElement *node;
+  guint listeners = G_MAXUINT;
+
+  node = gst_bin_get_by_name (GST_BIN (node_pipeline), node_name);
+  fail_if (node == NULL);
+  g_object_get (node, "num-listeners", &listeners, NULL);
+  gst_object_unref (node);
+
+  return listeners;
+}
+
+static gchar *
+listening_to (GstElement * listener)
+{
+  gchar *node_name = NULL;
+
+  g_object_get (listener, "listen-to", &node_name, NULL);
+
+  return node_name;
+}
+
+/*
+ * Something to do from inside an attach. A node asks a listener for its caps
+ * while it attaches it, which queries the listener's peer, and a probe on
+ * that query runs on the stack that is attaching. The action runs once, for
+ * the first caps query made on the thread that armed it.
+ */
+typedef void (*AttachAction) (gpointer data);
+
+static AttachAction attach_action = NULL;
+static gpointer attach_action_data = NULL;
+static GThread *attach_thread = NULL;
+static gint attach_actions = 0;
+
+static GstPadProbeReturn
+act_on_caps_query (GstPad * pad, GstPadProbeInfo * info, gpointer data)
+{
+  GstQuery *query = GST_PAD_PROBE_INFO_QUERY (info);
+
+  if (GST_QUERY_TYPE (query) == GST_QUERY_CAPS && attach_action
+      && attach_thread == g_thread_self ()) {
+    AttachAction action = attach_action;
+
+    attach_action = NULL;
+    attach_actions++;
+    action (attach_action_data);
+  }
+
+  return GST_PAD_PROBE_OK;
+}
+
+static GstElement *
+tap_with_attach_probe (GstElement * listener_pipeline)
+{
+  GstElement *listener;
+  GstPad *pad;
+
+  listener = gst_bin_get_by_name (GST_BIN (listener_pipeline), "tap");
+  fail_if (listener == NULL);
+  pad = gst_element_get_static_pad (listener, "src");
+  gst_pad_add_probe (pad, GST_PAD_PROBE_TYPE_QUERY_DOWNSTREAM,
+      act_on_caps_query, NULL, NULL);
+  gst_object_unref (pad);
+
+  return listener;
+}
+
+static void
+during_next_attach (AttachAction action, gpointer data)
+{
+  attach_action_data = data;
+  attach_thread = g_thread_self ();
+  attach_actions = 0;
+  attach_action = action;
+}
+
+static void
+listen_to_other_cb (gpointer data)
+{
+  g_object_set (data, "listen-to", "other", NULL);
+}
+
+static void
+listen_to_nothing_cb (gpointer data)
+{
+  g_object_set (data, "listen-to", NULL, NULL);
+}
+
+static void
+stop_cb (gpointer data)
+{
+  gst_element_set_state (GST_ELEMENT (data), GST_STATE_NULL);
+}
+
+/*
+ * listen-to is set from inside the attach that a start makes. The start and
+ * the set are on one stack, so they cannot wait for each other. The set is
+ * the later request: the listener ends up on its node and nowhere else.
+ */
+GST_START_TEST (listen_to_set_while_start_attaches)
+{
+  GstElement *node_pipeline;
+  GstElement *other_pipeline;
+  GstElement *listener_pipeline;
+  GstElement *listener;
+  gchar *node_name;
+
+  node_pipeline = launch (NODE_PIPELINE);
+  other_pipeline = launch (OTHER_NODE_PIPELINE);
+  listener_pipeline = launch ("interpipesrc name=tap listen-to=node ! "
+      "fakesink async=false");
+  listener = tap_with_attach_probe (listener_pipeline);
+
+  play (node_pipeline);
+  play (other_pipeline);
+
+  during_next_attach (listen_to_other_cb, listener);
+  play (listener_pipeline);
+  fail_unless_equals_int (1, attach_actions);
+
+  fail_unless_equals_int (0, num_listeners (node_pipeline));
+  fail_unless_equals_int (1, num_listeners_of (other_pipeline, "other"));
+  node_name = listening_to (listener);
+  fail_unless_equals_string ("other", node_name);
+  g_free (node_name);
+
+  stop (listener_pipeline);
+  fail_unless_equals_int (0, num_listeners_of (other_pipeline, "other"));
+
+  gst_object_unref (listener);
+  gst_object_unref (listener_pipeline);
+  stop (node_pipeline);
+  gst_object_unref (node_pipeline);
+  stop (other_pipeline);
+  gst_object_unref (other_pipeline);
+}
+
+GST_END_TEST;
+
+/*
+ * A listener that is already registered is moved to another node, and it is
+ * stopped from inside that attach. The stop takes its entry out of the
+ * registry while the move is still using it. The listener ends up stopped
+ * and on no node, and keeps the name it was given for its next start.
+ */
+GST_START_TEST (listener_stopped_while_listen_to_attaches)
+{
+  GstElement *node_pipeline;
+  GstElement *other_pipeline;
+  GstElement *listener_pipeline;
+  GstElement *listener;
+  gchar *node_name;
+
+  node_pipeline = launch (NODE_PIPELINE);
+  other_pipeline = launch (OTHER_NODE_PIPELINE);
+  listener_pipeline = launch ("interpipesrc name=tap listen-to=node ! "
+      "fakesink async=false");
+  listener = tap_with_attach_probe (listener_pipeline);
+
+  play (node_pipeline);
+  play (other_pipeline);
+  play (listener_pipeline);
+  fail_unless_equals_int (1, num_listeners (node_pipeline));
+
+  during_next_attach (stop_cb, listener_pipeline);
+  g_object_set (listener, "listen-to", "other", NULL);
+  fail_unless_equals_int (1, attach_actions);
+
+  fail_unless_equals_int (0, num_listeners (node_pipeline));
+  fail_unless_equals_int (0, num_listeners_of (other_pipeline, "other"));
+  node_name = listening_to (listener);
+  fail_unless_equals_string ("other", node_name);
+  g_free (node_name);
+
+  /* Stopped and out of the registry: a new node does not get it. */
+  stop (node_pipeline);
+  gst_object_unref (node_pipeline);
+  node_pipeline = launch (NODE_PIPELINE);
+  play (node_pipeline);
+  fail_unless_equals_int (0, num_listeners (node_pipeline));
+
+  /* The next start attaches it to the node it was last given. */
+  play (listener_pipeline);
+  fail_unless_equals_int (0, num_listeners (node_pipeline));
+  fail_unless_equals_int (1, num_listeners_of (other_pipeline, "other"));
+
+  stop (listener_pipeline);
+  gst_object_unref (listener);
+  gst_object_unref (listener_pipeline);
+  stop (node_pipeline);
+  gst_object_unref (node_pipeline);
+  stop (other_pipeline);
+  gst_object_unref (other_pipeline);
+}
+
+GST_END_TEST;
+
+/*
+ * A listener that is already registered is moved to another node, and
+ * listen-to is cleared from inside that attach. Clearing it leaves the
+ * registry, which frees the entry the move is using. The clear is the later
+ * request: the listener is running, on no node, and listens to nothing.
+ */
+GST_START_TEST (listen_to_cleared_while_listen_to_attaches)
+{
+  GstElement *node_pipeline;
+  GstElement *other_pipeline;
+  GstElement *listener_pipeline;
+  GstElement *listener;
+  gchar *node_name;
+
+  node_pipeline = launch (NODE_PIPELINE);
+  other_pipeline = launch (OTHER_NODE_PIPELINE);
+  listener_pipeline = launch ("interpipesrc name=tap listen-to=node ! "
+      "fakesink async=false");
+  listener = tap_with_attach_probe (listener_pipeline);
+
+  play (node_pipeline);
+  play (other_pipeline);
+  play (listener_pipeline);
+  fail_unless_equals_int (1, num_listeners (node_pipeline));
+
+  during_next_attach (listen_to_nothing_cb, listener);
+  g_object_set (listener, "listen-to", "other", NULL);
+  fail_unless_equals_int (1, attach_actions);
+
+  fail_unless_equals_int (0, num_listeners (node_pipeline));
+  fail_unless_equals_int (0, num_listeners_of (other_pipeline, "other"));
+  node_name = listening_to (listener);
+  fail_unless (node_name == NULL);
+
+  /* Out of the registry: a node of either name does not get it. */
+  stop (other_pipeline);
+  gst_object_unref (other_pipeline);
+  other_pipeline = launch (OTHER_NODE_PIPELINE);
+  play (other_pipeline);
+  fail_unless_equals_int (0, num_listeners_of (other_pipeline, "other"));
+
+  /* Still running, and still able to listen. */
+  g_object_set (listener, "listen-to", "node", NULL);
+  fail_unless_equals_int (1, num_listeners (node_pipeline));
+
+  stop (listener_pipeline);
+  gst_object_unref (listener);
+  gst_object_unref (listener_pipeline);
+  stop (node_pipeline);
+  gst_object_unref (node_pipeline);
+  stop (other_pipeline);
+  gst_object_unref (other_pipeline);
+}
+
+GST_END_TEST;
+
 static Suite *
 gst_interpipe_suite (void)
 {
@@ -490,6 +748,9 @@ gst_interpipe_suite (void)
   tcase_add_test (tc, same_named_listeners_are_independent);
   tcase_add_test (tc, duplicate_node_does_not_remove_original);
   tcase_add_test (tc, listener_follows_rebuilt_node);
+  tcase_add_test (tc, listen_to_set_while_start_attaches);
+  tcase_add_test (tc, listener_stopped_while_listen_to_attaches);
+  tcase_add_test (tc, listen_to_cleared_while_listen_to_attaches);
 
   return suite;
 }

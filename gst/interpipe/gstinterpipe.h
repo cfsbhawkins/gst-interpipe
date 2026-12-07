@@ -54,6 +54,25 @@ GstInterPipeINode * gst_inter_pipe_get_node (const gchar * node_name);
  */
 gboolean gst_inter_pipe_listen_node (GstInterPipeIListener * listener,
     const gchar * node_name);
+
+/**
+ * gst_inter_pipe_listen_node_full:
+ * @listener:(transfer none)(not nullable): The listener object to attach to the node
+ * @node_name:(transfer none)(not nullable): The name of the node to attach to
+ * @overtaken:(out)(optional): Whether a later request replaced this one
+ *
+ * Like gst_inter_pipe_listen_node(), and says why it returned FALSE.
+ *
+ * Attaching calls into the listener, and what it calls may leave the
+ * registry or listen to another node before this returns. That later request
+ * stands, and this one returns FALSE with @overtaken set and nothing of its
+ * own left behind. A caller that rolls back on failure must not do so then:
+ * the listener is where the later request put it.
+ *
+ * Returns: TRUE if the listener was registered correctly, FALSE otherwise.
+ */
+gboolean gst_inter_pipe_listen_node_full (GstInterPipeIListener * listener,
+    const gchar * node_name, gboolean * overtaken);
 /**
  * gst_inter_pipe_leave_node:
  * @listener: (transfer none)(not nullable): The listener to detach
