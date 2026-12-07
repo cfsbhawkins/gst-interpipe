@@ -54,13 +54,34 @@ GstInterPipeINode * gst_inter_pipe_get_node (const gchar * node_name);
  */
 gboolean gst_inter_pipe_listen_node (GstInterPipeIListener * listener,
     const gchar * node_name);
+
+/**
+ * gst_inter_pipe_listen_node_full:
+ * @listener:(transfer none)(not nullable): The listener object to attach to the node
+ * @node_name:(transfer none)(not nullable): The name of the node to attach to
+ * @overtaken:(out)(optional): Whether a later request replaced this one
+ *
+ * Like gst_inter_pipe_listen_node(), and says why it returned FALSE.
+ *
+ * Attaching calls into the listener, and what it calls may leave the
+ * registry or listen to another node before this returns. That later request
+ * stands, and this one returns FALSE with @overtaken set and nothing of its
+ * own left behind. A caller that rolls back on failure must not do so then:
+ * the listener is where the later request put it.
+ *
+ * Returns: TRUE if the listener was registered correctly, FALSE otherwise.
+ */
+gboolean gst_inter_pipe_listen_node_full (GstInterPipeIListener * listener,
+    const gchar * node_name, gboolean * overtaken);
 /**
  * gst_inter_pipe_leave_node:
  * @listener: (transfer none)(not nullable): The listener to detach
  *
- * Disconnect a listener from its respective node.
+ * Disconnect a listener from its respective node and take it out of the
+ * registry. The listener is not notified about nodes afterwards, whether or
+ * not its node could still be reached.
  *
- * Returns: TRUE if the listener was detached correclty, FALSE otherwise
+ * Returns: TRUE if the listener was registered, FALSE otherwise
  */
 gboolean gst_inter_pipe_leave_node (GstInterPipeIListener * listener);
 
@@ -82,9 +103,11 @@ gboolean gst_inter_pipe_add_node (GstInterPipeINode * node,
  * @node: (transfer none)(not nullable): The node object to be removed.
  * @node_name:(transfer none)(not nullable): The name of the node to remove 
  *
- * Remove a node from the nodes list.
+ * Remove a node from the nodes list and detach the listeners attached to it.
+ * They stay registered and attach to the next node added under that name.
  *
- * Returns: TRUE if the node was removed succesfully, FALSE otherwise. 
+ * Returns: TRUE if the node was removed succesfully, FALSE otherwise,
+ * including when @node_name is registered to a different node.
  */
 gboolean gst_inter_pipe_remove_node (GstInterPipeINode * node,
     const gchar * node_name);

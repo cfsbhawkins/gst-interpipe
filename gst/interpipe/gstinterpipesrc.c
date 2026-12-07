@@ -158,6 +158,26 @@ struct _GstInterPipeSrc
   /* Currently started and listening */
   gboolean listening;
 
+  /* Whether the element is between start() and stop(), and the lock that
+   * makes start, stop and a change of listen-to take turns. Without it a
+   * listen-to set on one thread while the element stops on another can
+   * register the element after its stop has left, and a stopped element
+   * that is still attached to a node is destroyed under that node's
+   * streaming thread. Taken before the registry's lock, so never from the
+   * node-added and node-removed callbacks, which run under that one.
+   *
+   * The lock is held across the registry call, and that call runs code the
+   * element does not control: attaching queries the peer for its caps, and
+   * dropping a node can destroy it. Either may come back into a stop or a
+   * change of listen-to on the same stack, so the lock is recursive. Such a
+   * nested change is complete when it returns, and it is the later one:
+   * listen_changes counts every change, and one that finds the count moved
+   * across its own registry call leaves the element as the nested change
+   * left it. Protected by listen_lock. */
+  gboolean started;
+  GRecMutex listen_lock;
+  guint listen_changes;
+
   /* Pending serial events, each a GstInterPipeSrcSerialEvent, guarded by
    * serial_events_lock because they are queued from the node's streaming
    * thread and drained from this element's. An event must reach downstream
@@ -291,6 +311,9 @@ gst_inter_pipe_src_init (GstInterPipeSrc * src)
 
   src->listen_to = NULL;
   src->listening = FALSE;
+  src->started = FALSE;
+  src->listen_changes = 0;
+  g_rec_mutex_init (&src->listen_lock);
   src->pending_serial_events = g_queue_new ();
   src->buffers_queued = 0;
   src->buffers_taken = 0;
@@ -326,61 +349,75 @@ gst_inter_pipe_src_set_property (GObject * object, guint prop_id,
        * but never hold it across a listen/leave call (those take the global
        * registry lock and the object lock is non-recursive). */
       gchar *old_name;
-      gboolean same;
+      gchar *before;
+      gboolean replaced;
+      guint change;
 
       node_name = g_strdup (g_value_get_string (value));
 
+      g_rec_mutex_lock (&src->listen_lock);
+      change = ++src->listen_changes;
       GST_OBJECT_LOCK (src);
-      same = (g_strcmp0 (src->listen_to, node_name) == 0);
+      before = g_strdup (src->listen_to);
       GST_OBJECT_UNLOCK (src);
 
-      if (same) {
+      if (g_strcmp0 (before, node_name) == 0) {
         /* We are already listening to that node, so nothing to do */
         GST_INFO_OBJECT (src, "Already listening to node %s", node_name);
         g_free (node_name);
       } else if (node_name != NULL) {
-        if (GST_BASE_SRC_IS_STARTED (GST_BASE_SRC (src))) {
+        gboolean listening = FALSE;
+
+        if (src->started) {
           /* valid node_name, BaseSrc started */
-          if (!gst_inter_pipe_src_listen_node (src, node_name)) {
+          listening = gst_inter_pipe_src_listen_node (src, node_name);
+        }
+
+        /* The attach runs code that can stop the element or set another
+         * listen-to on this stack. Either is the later change and is
+         * finished. Another listen-to has replaced this one altogether. A
+         * stop has not: the name still has to be kept for the next start. */
+        GST_OBJECT_LOCK (src);
+        replaced = change != src->listen_changes
+            && g_strcmp0 (src->listen_to, before) != 0;
+        if (replaced || (src->started && !listening)) {
+          GST_OBJECT_UNLOCK (src);
+          if (replaced)
+            GST_INFO_OBJECT (src, "Listening to node %s was replaced by a "
+                "listen-to set while attaching", node_name);
+          else if (change == src->listen_changes)
             GST_ERROR_OBJECT (src, "Could not listen to node %s", node_name);
-            g_free (node_name);
-          } else {
-            GST_OBJECT_LOCK (src);
-            old_name = src->listen_to;
-            src->listen_to = node_name;
-            src->listening = TRUE;
-            GST_OBJECT_UNLOCK (src);
-            g_free (old_name);
-            GST_INFO_OBJECT (src, "Listening to node %s", node_name);
-          }
+          g_free (node_name);
         } else {
-          /* valid node_name, not started */
-          GST_OBJECT_LOCK (src);
           old_name = src->listen_to;
           src->listen_to = node_name;
+          src->listening = src->started && listening;
           GST_OBJECT_UNLOCK (src);
           g_free (old_name);
+          if (listening)
+            GST_INFO_OBJECT (src, "Listening to node %s", node_name);
         }
       } else {
-        if (src->listening) {
-          /* NULL node name, currently listening */
-          if (!gst_inter_pipe_leave_node (listener))
-            GST_WARNING_OBJECT (src, "Unable to remove listener from node");
-          GST_OBJECT_LOCK (src);
+        /* NULL node name. Leaving can destroy the node, and what runs then
+         * can set another listen-to, which is the later change and stands. */
+        if (src->listening && !gst_inter_pipe_leave_node (listener))
+          GST_WARNING_OBJECT (src, "Unable to remove listener from node");
+
+        GST_OBJECT_LOCK (src);
+        replaced = change != src->listen_changes
+            && g_strcmp0 (src->listen_to, before) != 0;
+        if (replaced) {
+          GST_OBJECT_UNLOCK (src);
+        } else {
           old_name = src->listen_to;
           src->listen_to = NULL;
           src->listening = FALSE;
           GST_OBJECT_UNLOCK (src);
           g_free (old_name);
-        } else {
-          /* NULL node name, not listening/started */
-          GST_OBJECT_LOCK (src);
-          old_name = src->listen_to;
-          src->listen_to = NULL;
-          GST_OBJECT_UNLOCK (src);
-          g_free (old_name);
         }
       }
+      g_free (before);
+      g_rec_mutex_unlock (&src->listen_lock);
       break;
     }
     case PROP_BLOCK_SWITCH:
@@ -476,6 +513,13 @@ gst_inter_pipe_src_finalize (GObject * object)
 
   src = GST_INTER_PIPE_SRC (object);
 
+  /* A listener leaves the registry when it stops, and listen_lock keeps it
+   * from joining again afterwards, so there is normally nothing to leave
+   * here. This is the last point at which a listener that did stay behind
+   * can be taken out before it becomes a pointer to freed memory. */
+  gst_inter_pipe_leave_node (GST_INTER_PIPE_ILISTENER (src));
+  g_rec_mutex_clear (&src->listen_lock);
+
   /* Free pending serial events queue */
   g_queue_free_full (src->pending_serial_events,
       (GDestroyNotify) gst_inter_pipe_src_serial_event_free);
@@ -497,6 +541,7 @@ gst_inter_pipe_src_start (GstBaseSrc * base)
   GstBaseSrcClass *basesrc_class;
   GstInterPipeSrc *src;
   gchar *listen_to;
+  guint change;
 
   basesrc_class = GST_BASE_SRC_CLASS (gst_inter_pipe_src_parent_class);
   src = GST_INTER_PIPE_SRC (base);
@@ -504,14 +549,40 @@ gst_inter_pipe_src_start (GstBaseSrc * base)
   if (!basesrc_class->start (base))
     goto start_fail;
 
+  g_rec_mutex_lock (&src->listen_lock);
+  change = ++src->listen_changes;
+
+  /* Started before it joins the registry. A stop or a change of listen-to
+   * made from inside the attach then acts on a started element: the stop
+   * takes it out again, the listen-to is attached and not only stored. */
+  src->started = TRUE;
+
   GST_OBJECT_LOCK (src);
   listen_to = g_strdup (src->listen_to);
   GST_OBJECT_UNLOCK (src);
 
   if (listen_to) {
-    if (!gst_inter_pipe_src_listen_node (src, listen_to)) {
+    gboolean listening = gst_inter_pipe_src_listen_node (src, listen_to);
+
+    if (change != src->listen_changes) {
+      /* Changed from inside the attach, and that change is finished. A
+       * listen-to has put the element on its node. A stop has stopped it,
+       * and then this start did not happen. */
+      gboolean stopped = !src->started;
+
+      g_free (listen_to);
+      g_rec_mutex_unlock (&src->listen_lock);
+      if (stopped)
+        goto start_fail;
+      goto started;
+    }
+    if (!listening) {
       GST_ERROR_OBJECT (src, "Could not listen to node %s", listen_to);
       g_free (listen_to);
+      /* Not started, so not in the registry either. */
+      src->started = FALSE;
+      gst_inter_pipe_leave_node (GST_INTER_PIPE_ILISTENER (src));
+      g_rec_mutex_unlock (&src->listen_lock);
       goto start_fail;
     }
     GST_INFO_OBJECT (src, "Listening to node %s", listen_to);
@@ -521,6 +592,10 @@ gst_inter_pipe_src_start (GstBaseSrc * base)
   }
   /* else: valid to be started but not listening (yet) */
   g_free (listen_to);
+
+  g_rec_mutex_unlock (&src->listen_lock);
+
+started:
 
   if (GST_INTER_PIPE_SRC_RESTART_TIMESTAMP == src->stream_sync)
     gst_base_src_set_do_timestamp (base, TRUE);
@@ -551,19 +626,27 @@ gst_inter_pipe_src_stop (GstBaseSrc * base)
     gst_app_src_end_of_stream(GST_APP_SRC(appsrc));
   }
 
+  g_rec_mutex_lock (&src->listen_lock);
+  src->listen_changes++;
+  src->started = FALSE;
+
   GST_OBJECT_LOCK (src);
   was_listening = src->listening;
   listen_to = g_strdup (src->listen_to);
+  src->listening = FALSE;
   GST_OBJECT_UNLOCK (src);
 
-  if (was_listening) {
+  if (was_listening)
     GST_INFO_OBJECT (src, "Removing listener from node %s", listen_to);
-    gst_inter_pipe_leave_node (listener);
-    GST_OBJECT_LOCK (src);
-    src->listening = FALSE;
-    GST_OBJECT_UNLOCK (src);
-  }
   g_free (listen_to);
+
+  /* Whether or not it counts as listening: a stop made from inside a start
+   * or a listen-to that is still attaching finds the element in the
+   * registry before that flag is set, and has to take it out. A change of
+   * listen-to made from inside this call finds a stopped element and only
+   * stores the name. */
+  gst_inter_pipe_leave_node (listener);
+  g_rec_mutex_unlock (&src->listen_lock);
 
   /* Drop the negotiated appsrc caps so a restart or reconnect renegotiates
    * cleanly. Otherwise a stale caps set lingers and an
@@ -829,15 +912,15 @@ gst_inter_pipe_src_node_removed (GstInterPipeIListener * iface,
 
   src = GST_INTER_PIPE_SRC (iface);
 
-  GST_INFO_OBJECT (src, "Node %s removed. Leaving.", node_name);
-
   GST_OBJECT_LOCK (src);
   match = (g_strcmp0 (src->listen_to, node_name) == 0);
   GST_OBJECT_UNLOCK (src);
 
-  if (match) {
-    gst_inter_pipe_leave_node (iface);
-  }
+  /* The registry has already detached this listener from the node. It stays
+   * registered, so it is told when a node with this name comes back. */
+  if (match)
+    GST_INFO_OBJECT (src, "Node %s removed. Waiting for it to return.",
+        node_name);
 
   return TRUE;
 }
@@ -1282,6 +1365,7 @@ static gboolean
 gst_inter_pipe_src_listen_node (GstInterPipeSrc * src, const gchar * node_name)
 {
   GstInterPipeIListener *listener;
+  gboolean overtaken = FALSE;
 
   listener = GST_INTER_PIPE_ILISTENER (src);
 
@@ -1295,8 +1379,13 @@ gst_inter_pipe_src_listen_node (GstInterPipeSrc * src, const gchar * node_name)
    * buffer (the node may publish different caps than the previous one). */
   src->caps_primed = FALSE;
 
-  if (!gst_inter_pipe_listen_node (listener, node_name)) {
+  if (!gst_inter_pipe_listen_node_full (listener, node_name, &overtaken)) {
     gchar *current;
+
+    /* A stop or another listen-to ran from inside the attach and has put
+     * the listener where it belongs. Rolling back would undo it. */
+    if (overtaken)
+      return FALSE;
 
     gst_inter_pipe_leave_node (listener);
 
