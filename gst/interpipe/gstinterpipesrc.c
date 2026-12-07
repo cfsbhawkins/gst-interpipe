@@ -158,6 +158,16 @@ struct _GstInterPipeSrc
   /* Currently started and listening */
   gboolean listening;
 
+  /* Whether the element is between start() and stop(), and the lock that
+   * makes start, stop and a change of listen-to take turns. Without it a
+   * listen-to set on one thread while the element stops on another can
+   * register the element after its stop has left, and a stopped element
+   * that is still attached to a node is destroyed under that node's
+   * streaming thread. Taken before the registry's lock, so never from the
+   * node-added and node-removed callbacks, which run under that one. */
+  gboolean started;
+  GMutex listen_lock;
+
   /* Pending serial events, each a GstInterPipeSrcSerialEvent, guarded by
    * serial_events_lock because they are queued from the node's streaming
    * thread and drained from this element's. An event must reach downstream
@@ -291,6 +301,8 @@ gst_inter_pipe_src_init (GstInterPipeSrc * src)
 
   src->listen_to = NULL;
   src->listening = FALSE;
+  src->started = FALSE;
+  g_mutex_init (&src->listen_lock);
   src->pending_serial_events = g_queue_new ();
   src->buffers_queued = 0;
   src->buffers_taken = 0;
@@ -330,6 +342,7 @@ gst_inter_pipe_src_set_property (GObject * object, guint prop_id,
 
       node_name = g_strdup (g_value_get_string (value));
 
+      g_mutex_lock (&src->listen_lock);
       GST_OBJECT_LOCK (src);
       same = (g_strcmp0 (src->listen_to, node_name) == 0);
       GST_OBJECT_UNLOCK (src);
@@ -339,7 +352,7 @@ gst_inter_pipe_src_set_property (GObject * object, guint prop_id,
         GST_INFO_OBJECT (src, "Already listening to node %s", node_name);
         g_free (node_name);
       } else if (node_name != NULL) {
-        if (GST_BASE_SRC_IS_STARTED (GST_BASE_SRC (src))) {
+        if (src->started) {
           /* valid node_name, BaseSrc started */
           if (!gst_inter_pipe_src_listen_node (src, node_name)) {
             GST_ERROR_OBJECT (src, "Could not listen to node %s", node_name);
@@ -381,6 +394,7 @@ gst_inter_pipe_src_set_property (GObject * object, guint prop_id,
           g_free (old_name);
         }
       }
+      g_mutex_unlock (&src->listen_lock);
       break;
     }
     case PROP_BLOCK_SWITCH:
@@ -476,6 +490,13 @@ gst_inter_pipe_src_finalize (GObject * object)
 
   src = GST_INTER_PIPE_SRC (object);
 
+  /* A listener leaves the registry when it stops, and listen_lock keeps it
+   * from joining again afterwards, so there is normally nothing to leave
+   * here. This is the last point at which a listener that did stay behind
+   * can be taken out before it becomes a pointer to freed memory. */
+  gst_inter_pipe_leave_node (GST_INTER_PIPE_ILISTENER (src));
+  g_mutex_clear (&src->listen_lock);
+
   /* Free pending serial events queue */
   g_queue_free_full (src->pending_serial_events,
       (GDestroyNotify) gst_inter_pipe_src_serial_event_free);
@@ -504,6 +525,8 @@ gst_inter_pipe_src_start (GstBaseSrc * base)
   if (!basesrc_class->start (base))
     goto start_fail;
 
+  g_mutex_lock (&src->listen_lock);
+
   GST_OBJECT_LOCK (src);
   listen_to = g_strdup (src->listen_to);
   GST_OBJECT_UNLOCK (src);
@@ -512,6 +535,7 @@ gst_inter_pipe_src_start (GstBaseSrc * base)
     if (!gst_inter_pipe_src_listen_node (src, listen_to)) {
       GST_ERROR_OBJECT (src, "Could not listen to node %s", listen_to);
       g_free (listen_to);
+      g_mutex_unlock (&src->listen_lock);
       goto start_fail;
     }
     GST_INFO_OBJECT (src, "Listening to node %s", listen_to);
@@ -521,6 +545,9 @@ gst_inter_pipe_src_start (GstBaseSrc * base)
   }
   /* else: valid to be started but not listening (yet) */
   g_free (listen_to);
+
+  src->started = TRUE;
+  g_mutex_unlock (&src->listen_lock);
 
   if (GST_INTER_PIPE_SRC_RESTART_TIMESTAMP == src->stream_sync)
     gst_base_src_set_do_timestamp (base, TRUE);
@@ -551,6 +578,9 @@ gst_inter_pipe_src_stop (GstBaseSrc * base)
     gst_app_src_end_of_stream(GST_APP_SRC(appsrc));
   }
 
+  g_mutex_lock (&src->listen_lock);
+  src->started = FALSE;
+
   GST_OBJECT_LOCK (src);
   was_listening = src->listening;
   listen_to = g_strdup (src->listen_to);
@@ -564,6 +594,7 @@ gst_inter_pipe_src_stop (GstBaseSrc * base)
     GST_OBJECT_UNLOCK (src);
   }
   g_free (listen_to);
+  g_mutex_unlock (&src->listen_lock);
 
   /* Drop the negotiated appsrc caps so a restart or reconnect renegotiates
    * cleanly. Otherwise a stale caps set lingers and an
@@ -829,15 +860,15 @@ gst_inter_pipe_src_node_removed (GstInterPipeIListener * iface,
 
   src = GST_INTER_PIPE_SRC (iface);
 
-  GST_INFO_OBJECT (src, "Node %s removed. Leaving.", node_name);
-
   GST_OBJECT_LOCK (src);
   match = (g_strcmp0 (src->listen_to, node_name) == 0);
   GST_OBJECT_UNLOCK (src);
 
-  if (match) {
-    gst_inter_pipe_leave_node (iface);
-  }
+  /* The registry has already detached this listener from the node. It stays
+   * registered, so it is told when a node with this name comes back. */
+  if (match)
+    GST_INFO_OBJECT (src, "Node %s removed. Waiting for it to return.",
+        node_name);
 
   return TRUE;
 }

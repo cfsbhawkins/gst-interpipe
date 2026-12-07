@@ -58,9 +58,11 @@ gboolean gst_inter_pipe_listen_node (GstInterPipeIListener * listener,
  * gst_inter_pipe_leave_node:
  * @listener: (transfer none)(not nullable): The listener to detach
  *
- * Disconnect a listener from its respective node.
+ * Disconnect a listener from its respective node and take it out of the
+ * registry. The listener is not notified about nodes afterwards, whether or
+ * not its node could still be reached.
  *
- * Returns: TRUE if the listener was detached correclty, FALSE otherwise
+ * Returns: TRUE if the listener was registered, FALSE otherwise
  */
 gboolean gst_inter_pipe_leave_node (GstInterPipeIListener * listener);
 
@@ -82,9 +84,11 @@ gboolean gst_inter_pipe_add_node (GstInterPipeINode * node,
  * @node: (transfer none)(not nullable): The node object to be removed.
  * @node_name:(transfer none)(not nullable): The name of the node to remove 
  *
- * Remove a node from the nodes list.
+ * Remove a node from the nodes list and detach the listeners attached to it.
+ * They stay registered and attach to the next node added under that name.
  *
- * Returns: TRUE if the node was removed succesfully, FALSE otherwise. 
+ * Returns: TRUE if the node was removed succesfully, FALSE otherwise,
+ * including when @node_name is registered to a different node.
  */
 gboolean gst_inter_pipe_remove_node (GstInterPipeINode * node,
     const gchar * node_name);
