@@ -1136,6 +1136,28 @@ gst_inter_pipe_sink_push_to_listener (gpointer key, gpointer data,
     g_hash_table_add (fan_out->accepted, listener);
 }
 
+/* The buffer to share between the listeners in place of the given one.
+ *
+ * GStreamer judges whether a buffer flagged LOCKABLE is writable by its lock
+ * state and not by how many hold it, so every listener would find the one
+ * buffer writable and change it under the others. The Rockchip decoder flags
+ * its frames so. Such a buffer is replaced by a copy without the flag, which
+ * shares the frame's memory. The flag has to go explicitly, because copying a
+ * buffer copies its flags. Returns NULL if the buffer cannot be copied. */
+static GstBuffer *
+gst_inter_pipe_sink_shareable_buffer (GstBuffer * buffer)
+{
+  GstBuffer *copy;
+
+  if (!GST_MINI_OBJECT_FLAG_IS_SET (buffer, GST_MINI_OBJECT_FLAG_LOCKABLE))
+    return gst_buffer_ref (buffer);
+
+  copy = gst_buffer_copy (buffer);
+  if (copy)
+    GST_MINI_OBJECT_FLAG_UNSET (copy, GST_MINI_OBJECT_FLAG_LOCKABLE);
+  return copy;
+}
+
 /* Forward the sample's buffer to every listener not in skip (may be NULL),
  * recording in accepted (may be NULL) those that took it. Takes ownership of
  * the sample. */
@@ -1152,6 +1174,12 @@ gst_inter_pipe_sink_process_sample (GstInterPipeSink * sink, GstSample * sample,
   fan_out.buffer = gst_sample_get_buffer (sample);
   if (!fan_out.buffer) {
     GST_LOG_OBJECT (sink, "Sample carries no buffer, nothing to forward");
+    gst_sample_unref (sample);
+    return;
+  }
+  fan_out.buffer = gst_inter_pipe_sink_shareable_buffer (fan_out.buffer);
+  if (!fan_out.buffer) {
+    GST_WARNING_OBJECT (sink, "Could not copy the buffer, dropping it");
     gst_sample_unref (sample);
     return;
   }
@@ -1189,6 +1217,7 @@ gst_inter_pipe_sink_process_sample (GstInterPipeSink * sink, GstSample * sample,
 
   if (fan_out.unprimed)
     gst_inter_pipe_sink_free_listener_caps (fan_out.unprimed);
+  gst_buffer_unref (fan_out.buffer);
   gst_sample_unref (sample);
 
   /* Outside the lock: upstream may answer a reconfigure by querying this

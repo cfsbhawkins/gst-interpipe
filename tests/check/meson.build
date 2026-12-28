@@ -3,6 +3,7 @@ core_tests = [
   [ 'gst/test_allow_renegotiation_property.c' ],
   [ 'gst/test_anonymous_connection.c' ],
   [ 'gst/test_block_switch.c' ],
+  [ 'gst/test_buffer_properties.c' ],
   [ 'gst/test_caps_renegotiation.c' ],
   [ 'gst/test_cold_attach.c' ],
   [ 'gst/test_force_key_unit_event.c' ],

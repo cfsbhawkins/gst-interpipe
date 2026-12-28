@@ -1078,7 +1078,9 @@ gst_inter_pipe_src_push_buffer (GstInterPipeIListener * iface,
         GST_TIME_ARGS (GST_BUFFER_PTS (buffer)));
   } else if (GST_INTER_PIPE_SRC_RESTART_TIMESTAMP == src->stream_sync) {
     if (GST_STATE (src) == GST_STATE_PLAYING) {
-      /* Remove the incoming timestamp to be generated according this basetime */
+      /* Remove the incoming timestamp to be generated according this basetime.
+       * The other listeners hold this buffer too and keep theirs. */
+      buffer = gst_buffer_make_writable (buffer);
       GST_BUFFER_PTS (buffer) = GST_CLOCK_TIME_NONE;
       GST_BUFFER_DTS (buffer) = GST_CLOCK_TIME_NONE;
     } else {
