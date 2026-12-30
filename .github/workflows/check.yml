@@ -13,14 +13,6 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # Temporary: tells a job that cannot get a runner from one that is never
-  # offered to any.
-  probe:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - run: echo "runner $(uname -m)"
-
   check:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
