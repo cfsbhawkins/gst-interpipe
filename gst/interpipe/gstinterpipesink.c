@@ -1280,23 +1280,27 @@ gst_inter_pipe_sink_new_buffer (GstAppSink * asink, gpointer data)
  * element forwards events as they pass (gst_inter_pipe_sink_event) and pulls
  * nothing but samples, so events that come with no buffers between them, as
  * from a producer that sends gap events while it has no data, would pile up
- * for as long as that lasts. Take each one out as it comes. That is also
- * when appsink applies a caps or segment event to the samples that follow,
- * which makes no difference to them. */
+ * for as long as that lasts. Take out what is there as each one comes. That
+ * is also when appsink applies a caps or segment event to the samples that
+ * follow, which makes no difference to them.
+ *
+ * It can be more than the one event: older versions of appsink (1.24 is
+ * one) queue a second copy of every caps event, once the base sink has
+ * handled it, and do not announce that one. */
 static gboolean
 gst_inter_pipe_sink_new_event (GstAppSink * asink, gpointer data)
 {
   GstMiniObject *object;
 
-  object = gst_app_sink_try_pull_object (asink, 0);
-
-  /* Every sample is pulled as it is rendered, so this is the event. Should
-   * a sample ever be ahead of it, the listeners still have to get it. */
-  if (object && GST_IS_SAMPLE (object))
-    gst_inter_pipe_sink_process_sample (GST_INTER_PIPE_SINK (asink),
-        GST_SAMPLE_CAST (object), NULL, NULL);
-  else if (object)
-    gst_mini_object_unref (object);
+  while ((object = gst_app_sink_try_pull_object (asink, 0))) {
+    /* Every sample is pulled as it is rendered, so these are events. Should
+     * a sample ever be among them, the listeners still have to get it. */
+    if (GST_IS_SAMPLE (object))
+      gst_inter_pipe_sink_process_sample (GST_INTER_PIPE_SINK (asink),
+          GST_SAMPLE_CAST (object), NULL, NULL);
+    else
+      gst_mini_object_unref (object);
+  }
 
   /* Not handled: the base sink still has to act on the event. */
   return FALSE;
