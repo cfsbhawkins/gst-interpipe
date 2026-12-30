@@ -235,8 +235,10 @@ typedef struct
   GstElement *pipeline;
   GMutex lock;
   GCond cond;
-  /* Frames the gate may let through, and frames that reached the sink. */
+  /* Frames the gate may let through, frames that came to it, and frames that
+   * reached the sink. */
   guint allowed;
+  guint arrived;
   guint passed;
   guint received;
   gboolean open;
@@ -251,6 +253,8 @@ consumer_gate (GstPad * pad, GstPadProbeInfo * info, gpointer user_data)
   Consumer *consumer = user_data;
 
   g_mutex_lock (&consumer->lock);
+  consumer->arrived++;
+  g_cond_broadcast (&consumer->cond);
   while (!consumer->open && consumer->passed >= consumer->allowed)
     g_cond_wait (&consumer->cond, &consumer->lock);
   consumer->passed++;
@@ -324,16 +328,23 @@ consumer_new (const gchar * node, const gchar * stream_sync, gboolean writer)
   return consumer;
 }
 
-/* Let the consumer take frames up to the given count, and wait for them. */
+/* Let the consumer take frames up to the given count, and wait for them.
+ *
+ * A frame that reached the sink is not yet a frame the consumer has let go
+ * of, and one it still holds can cost the next consumer a copy. When the
+ * frame after these is already waiting in the consumer, wait for that one to
+ * come to the gate too: the streaming thread brings it only once it is done
+ * with the one before. */
 static void
-consumer_take (Consumer * consumer, guint count)
+consumer_take (Consumer * consumer, guint count, gboolean next_is_queued)
 {
   gint64 deadline = g_get_monotonic_time () + 10 * G_TIME_SPAN_SECOND;
+  guint arrivals = next_is_queued ? count + 1 : count;
 
   g_mutex_lock (&consumer->lock);
   consumer->allowed = count;
   g_cond_broadcast (&consumer->cond);
-  while (consumer->received < count)
+  while (consumer->received < count || consumer->arrived < arrivals)
     fail_unless (g_cond_wait_until (&consumer->cond, &consumer->lock,
             deadline), "frame %u did not reach the consumer", count);
   g_mutex_unlock (&consumer->lock);
@@ -448,10 +459,11 @@ measure (const Scenario * scenario, Cost * cost)
     /* One consumer after the other, so that what the second one finds does
      * not depend on how far the first one got. */
     for (c = 0; c < scenario->listeners; c++)
-      consumer_take (consumers[c], scenario->behind ? i : i + 1);
+      consumer_take (consumers[c], scenario->behind ? i : i + 1,
+          scenario->behind);
   }
   for (c = 0; c < scenario->listeners; c++)
-    consumer_take (consumers[c], FRAMES);
+    consumer_take (consumers[c], FRAMES, FALSE);
 
   cost->copies = g_atomic_int_get (&copies);
   cost->produced = g_atomic_int_get (&allocations) - cost->copies;
