@@ -346,7 +346,9 @@ consumer_take (Consumer * consumer, guint count, gboolean next_is_queued)
   g_cond_broadcast (&consumer->cond);
   while (consumer->received < count || consumer->arrived < arrivals)
     fail_unless (g_cond_wait_until (&consumer->cond, &consumer->lock,
-            deadline), "frame %u did not reach the consumer", count);
+            deadline), "the consumer has %u of %u frames at its sink and "
+        "%u of %u at its gate", consumer->received, count, consumer->arrived,
+        arrivals);
   g_mutex_unlock (&consumer->lock);
 }
 
@@ -522,14 +524,24 @@ copies_allowed (const Scenario * scenario)
   return (scenario->listeners - 1) * FRAMES + 2;
 }
 
+/* Whether the producer's pool gets its buffers back in this scenario.
+ *
+ * Before GStreamer 1.24 a buffer let go of its metas before its memory. A
+ * pool buffer then came back while the last copy of it still held its
+ * memory, and the pool threw it away as not writable. That happens there to
+ * every frame whose re-stamped copy is the last thing to hold it: a listener
+ * that re-stamps and runs behind. */
 static gboolean
-pool_recycles_copied_buffers (void)
+pool_recycles (const Scenario * scenario)
 {
   guint major, minor, micro, nano;
 
   gst_version (&major, &minor, &micro, &nano);
+  if (major > 1 || (major == 1 && minor >= 24))
+    return TRUE;
 
-  return major > 1 || (major == 1 && minor >= 24);
+  return !scenario->behind
+      || g_str_equal (scenario->stream_sync, "passthrough-ts");
 }
 
 static void
@@ -547,16 +559,10 @@ check_scenario (const Scenario * scenario)
       scenario->behind ? "behind" : "prompt", cost.copies, FRAMES,
       copies_allowed (scenario));
 
-  /* A pool that got none of its buffers back would allocate one per frame.
-   *
-   * Before GStreamer 1.24 a buffer let go of its metas before its memory. A
-   * pool buffer then came back while the last copy of it still held its
-   * memory, and the pool threw it away as not writable. That happens there
-   * to every frame whose re-stamped copy is the last thing to hold it, so
-   * there is nothing to check. */
+  /* A pool that got none of its buffers back would allocate one per frame. */
   if (!scenario->pooled) {
     fail_unless_equals_int (cost.produced, FRAMES);
-  } else if (pool_recycles_copied_buffers ()) {
+  } else if (pool_recycles (scenario)) {
     fail_unless (cost.produced <= 4, "the pool allocated %d buffers for %d "
         "frames", cost.produced, FRAMES);
   }

@@ -1286,7 +1286,8 @@ gst_inter_pipe_sink_new_buffer (GstAppSink * asink, gpointer data)
  *
  * It can be more than the one event: older versions of appsink (1.24 is
  * one) queue a second copy of every caps event, once the base sink has
- * handled it, and do not announce that one. */
+ * handled it, and do not announce that one. It is there after this returns,
+ * so it stays until the next event or buffer: one object, never more. */
 static gboolean
 gst_inter_pipe_sink_new_event (GstAppSink * asink, gpointer data)
 {
