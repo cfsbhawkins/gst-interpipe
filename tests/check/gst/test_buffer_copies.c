@@ -522,6 +522,16 @@ copies_allowed (const Scenario * scenario)
   return (scenario->listeners - 1) * FRAMES + 2;
 }
 
+static gboolean
+pool_recycles_copied_buffers (void)
+{
+  guint major, minor, micro, nano;
+
+  gst_version (&major, &minor, &micro, &nano);
+
+  return major > 1 || (major == 1 && minor >= 24);
+}
+
 static void
 check_scenario (const Scenario * scenario)
 {
@@ -537,12 +547,19 @@ check_scenario (const Scenario * scenario)
       scenario->behind ? "behind" : "prompt", cost.copies, FRAMES,
       copies_allowed (scenario));
 
-  /* A pool that got none of its buffers back would allocate one per frame. */
-  if (scenario->pooled)
+  /* A pool that got none of its buffers back would allocate one per frame.
+   *
+   * Before GStreamer 1.24 a buffer let go of its metas before its memory. A
+   * pool buffer then came back while the last copy of it still held its
+   * memory, and the pool threw it away as not writable. That happens there
+   * to every frame whose re-stamped copy is the last thing to hold it, so
+   * there is nothing to check. */
+  if (!scenario->pooled) {
+    fail_unless_equals_int (cost.produced, FRAMES);
+  } else if (pool_recycles_copied_buffers ()) {
     fail_unless (cost.produced <= 4, "the pool allocated %d buffers for %d "
         "frames", cost.produced, FRAMES);
-  else
-    fail_unless_equals_int (cost.produced, FRAMES);
+  }
 }
 
 static void
