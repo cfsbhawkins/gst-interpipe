@@ -42,13 +42,23 @@ GST_START_TEST (interpipe_videocrop_producer_format_wins)
   GstCaps *caps;
   GstStructure *st;
   const gchar *format;
+  GstElementFactory *factory;
   GError *error = NULL;
 
-  /* Producer: videotestsrc through videoconvert into the node, with no format
-   * pinned. videotestsrc delivers I420 by default. */
+  /* videocrop does not come with the base plug-ins the other tests rely on.
+   * Without it there is nothing to test. */
+  factory = gst_element_factory_find ("videocrop");
+  if (factory == NULL) {
+    GST_WARNING ("videocrop is not installed, skipping the test");
+    return;
+  }
+  gst_object_unref (factory);
+
+  /* Producer: videotestsrc through videoconvert into the node, delivering
+   * I420. That is a format videocrop takes, but not the one it lists first. */
   sink = GST_PIPELINE (gst_parse_launch
-      ("videotestsrc is-live=true ! "
-          "video/x-raw,width=320,height=240,framerate=(fraction)30/1 ! "
+      ("videotestsrc is-live=true ! video/x-raw,format=I420,"
+          "width=320,height=240,framerate=(fraction)30/1 ! "
           "videoconvert ! interpipesink name=vcnode forward-events=true "
           "forward-eos=false sync=false async=false", &error));
   fail_if (error);

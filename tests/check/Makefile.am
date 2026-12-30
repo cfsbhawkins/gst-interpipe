@@ -25,6 +25,7 @@ $(CHECK_REGISTRY):
 check_PROGRAMS = gst/test_allow_renegotiation_property \
                  gst/test_anonymous_connection \
                  gst/test_block_switch \
+                 gst/test_buffer_copies \
                  gst/test_buffer_properties \
                  gst/test_caps_renegotiation \
                  gst/test_cold_attach \
@@ -45,9 +46,19 @@ check_PROGRAMS = gst/test_allow_renegotiation_property \
                  gst/test_producer_latency \
                  gst/test_reconfigure_event \
                  gst/test_serial_event_order \
-                 gst/test_set_caps
+                 gst/test_set_caps \
+                 gst/test_videocrop_format
 
 TESTS = $(check_PROGRAMS)
+
+# The Meson build has its own list of these tests.
+EXTRA_DIST = check-test-lists.sh meson.build
+
+check-local: check-test-lists
+
+.PHONY: check-test-lists
+check-test-lists:
+	$(SHELL) $(srcdir)/check-test-lists.sh $(srcdir)
 
 
 AM_CFLAGS =	$(GST_CFLAGS) \

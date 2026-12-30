@@ -3,6 +3,7 @@ core_tests = [
   [ 'gst/test_allow_renegotiation_property.c' ],
   [ 'gst/test_anonymous_connection.c' ],
   [ 'gst/test_block_switch.c' ],
+  [ 'gst/test_buffer_copies.c' ],
   [ 'gst/test_buffer_properties.c' ],
   [ 'gst/test_caps_renegotiation.c' ],
   [ 'gst/test_cold_attach.c' ],
@@ -24,6 +25,7 @@ core_tests = [
   [ 'gst/test_reconfigure_event.c' ],
   [ 'gst/test_serial_event_order.c' ],
   [ 'gst/test_set_caps.c' ],
+  [ 'gst/test_videocrop_format.c' ],
 ]
 
 # Add C Definitions for tests
@@ -66,3 +68,7 @@ foreach t : core_tests
     test(test_name, exe, env: env, timeout : 60)
   endif
 endforeach
+
+# The Autotools build has its own list of these tests.
+test('test_lists', find_program('check-test-lists.sh'),
+    args : [meson.current_source_dir()])
