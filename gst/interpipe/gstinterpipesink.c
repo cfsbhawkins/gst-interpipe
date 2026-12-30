@@ -73,6 +73,10 @@ static GstFlowReturn gst_inter_pipe_sink_new_buffer (GstAppSink * sink,
 static GstFlowReturn gst_inter_pipe_sink_new_preroll (GstAppSink * asink,
     gpointer data);
 static void gst_inter_pipe_sink_eos (GstAppSink * sink, gpointer data);
+#if GST_CHECK_VERSION (1, 20, 0)
+static gboolean gst_inter_pipe_sink_new_event (GstAppSink * asink,
+    gpointer data);
+#endif
 static gboolean gst_inter_pipe_sink_add_listener (GstInterPipeINode * iface,
     GstInterPipeIListener * listener);
 static gboolean gst_inter_pipe_sink_remove_listener (GstInterPipeINode * iface,
@@ -258,6 +262,9 @@ gst_inter_pipe_sink_init (GstInterPipeSink * sink)
   callbacks.eos = GST_DEBUG_FUNCPTR (gst_inter_pipe_sink_eos);
   callbacks.new_sample = GST_DEBUG_FUNCPTR (gst_inter_pipe_sink_new_buffer);
   callbacks.new_preroll = GST_DEBUG_FUNCPTR (gst_inter_pipe_sink_new_preroll);
+#if GST_CHECK_VERSION (1, 20, 0)
+  callbacks.new_event = GST_DEBUG_FUNCPTR (gst_inter_pipe_sink_new_event);
+#endif
   gst_app_sink_set_callbacks (GST_APP_SINK (sink), &callbacks, NULL, NULL);
 
   /*AppSink configuration */
@@ -1266,6 +1273,35 @@ gst_inter_pipe_sink_new_buffer (GstAppSink * asink, gpointer data)
   return GST_FLOW_OK;
 }
 
+
+#if GST_CHECK_VERSION (1, 20, 0)
+/* appsink keeps every serialized event in its queue for the application to
+ * pull, and only lets go of it when the sample behind it is pulled. This
+ * element forwards events as they pass (gst_inter_pipe_sink_event) and pulls
+ * nothing but samples, so events that come with no buffers between them, as
+ * from a producer that sends gap events while it has no data, would pile up
+ * for as long as that lasts. Take each one out as it comes. That is also
+ * when appsink applies a caps or segment event to the samples that follow,
+ * which makes no difference to them. */
+static gboolean
+gst_inter_pipe_sink_new_event (GstAppSink * asink, gpointer data)
+{
+  GstMiniObject *object;
+
+  object = gst_app_sink_try_pull_object (asink, 0);
+
+  /* Every sample is pulled as it is rendered, so this is the event. Should
+   * a sample ever be ahead of it, the listeners still have to get it. */
+  if (object && GST_IS_SAMPLE (object))
+    gst_inter_pipe_sink_process_sample (GST_INTER_PIPE_SINK (asink),
+        GST_SAMPLE_CAST (object), NULL, NULL);
+  else if (object)
+    gst_mini_object_unref (object);
+
+  /* Not handled: the base sink still has to act on the event. */
+  return FALSE;
+}
+#endif
 
 /* Whether the pipeline this sink belongs to is headed for a state below
  * PLAYING, so the buffer prerolled now will not be rendered soon. */

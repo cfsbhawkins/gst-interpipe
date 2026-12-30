@@ -15,6 +15,7 @@ core_tests = [
   [ 'gst/test_invalid_caps.c' ],
   [ 'gst/test_leaky_queue_events.c' ],
   [ 'gst/test_listener_registry.c' ],
+  [ 'gst/test_node_event_queue.c' ],
   [ 'gst/test_node_name_removed.c' ],
   [ 'gst/test_out_of_bounds_events.c' ],
   [ 'gst/test_out_of_bounds_upstream_events.c' ],

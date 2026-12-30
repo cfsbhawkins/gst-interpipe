@@ -37,6 +37,7 @@ check_PROGRAMS = gst/test_allow_renegotiation_property \
                  gst/test_invalid_caps \
                  gst/test_leaky_queue_events \
                  gst/test_listener_registry \
+                 gst/test_node_event_queue \
                  gst/test_node_name_removed \
                  gst/test_out_of_bounds_events \
                  gst/test_out_of_bounds_upstream_events \
