@@ -21,6 +21,13 @@
 #include "config.h"
 #endif
 
+#ifdef __linux__
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <sched.h>
+#endif
+
 #include <gst/check/gstcheck.h>
 #include <gst/check/gstharness.h>
 #include <gst/app/gstappsrc.h>
@@ -47,6 +54,11 @@
 
 #define HOLD_AT 2
 #define LAST_STALLED 12
+#define REPEATED 100
+#define REPEATS 40
+#define BLOCKING_QUEUE "block=true max-buffers=1 max-bytes=0 max-time=0"
+#define BLOCKING_BYTES "block=true max-buffers=0 max-bytes=128 max-time=0"
+#define LARGE_FRAME_SIZE 1024
 #define QUEUE_FRAMES 3
 #define FRAME_SIZE 64
 #define FRAME_DURATION GST_SECOND
@@ -88,6 +100,70 @@ order_free (Order * o)
   g_free (o);
 }
 
+#ifdef __linux__
+/*
+ * The order in which the two threads get to run decides which of the
+ * element's rules a case exercises. With one processor the consumer runs as
+ * soon as a push wakes it, and has the buffer before the push has returned;
+ * with several it mostly has it after. The cases run both ways.
+ *
+ * A thread inherits the processors of the one that starts it, and the
+ * consumer's streaming thread is started by a thread GLib keeps from an
+ * earlier case when the cases do not run in a process each. So it sets its
+ * own, from hold_probe.
+ */
+static cpu_set_t all_cpus;
+static cpu_set_t one_cpu;
+static gboolean have_cpus;
+static gboolean on_one_cpu;
+
+static void
+find_cpus (void)
+{
+  gint cpu = 0;
+
+  if (sched_getaffinity (0, sizeof (all_cpus), &all_cpus) != 0)
+    return;
+
+  while (cpu < CPU_SETSIZE && !CPU_ISSET (cpu, &all_cpus))
+    cpu++;
+  if (cpu == CPU_SETSIZE)
+    return;
+
+  CPU_ZERO (&one_cpu);
+  CPU_SET (cpu, &one_cpu);
+  have_cpus = TRUE;
+}
+
+/* For the calling thread. */
+static void
+use_cpus (void)
+{
+  if (have_cpus)
+    sched_setaffinity (0, sizeof (cpu_set_t),
+        on_one_cpu ? &one_cpu : &all_cpus);
+}
+
+static void
+run_on_one_cpu (void)
+{
+  on_one_cpu = TRUE;
+  use_cpus ();
+}
+
+static void
+run_on_all_cpus (void)
+{
+  on_one_cpu = FALSE;
+  use_cpus ();
+}
+#else
+static void
+use_cpus (void)
+{
+}
+#endif
+
 /* On the consumer's source pad: hold the streaming thread on frame HOLD_AT
  * until the test releases it. */
 static GstPadProbeReturn
@@ -95,6 +171,8 @@ hold_probe (GstPad * pad, GstPadProbeInfo * info, gpointer user_data)
 {
   Order *o = user_data;
   gint64 deadline;
+
+  use_cpus ();
 
   if (GST_BUFFER_OFFSET (GST_PAD_PROBE_INFO_BUFFER (info)) != HOLD_AT)
     return GST_PAD_PROBE_OK;
@@ -149,16 +227,22 @@ index_of (GArray * array, guint64 item)
   return -1;
 }
 
-static void
-push_frame (GstHarness * h, guint64 n)
+static GstFlowReturn
+push_frame_of_size (GstHarness * h, guint64 n, gsize size)
 {
-  GstBuffer *buffer = gst_harness_create_buffer (h, FRAME_SIZE);
+  GstBuffer *buffer = gst_harness_create_buffer (h, size);
 
   GST_BUFFER_PTS (buffer) = n * FRAME_DURATION;
   GST_BUFFER_DURATION (buffer) = FRAME_DURATION;
   GST_BUFFER_OFFSET (buffer) = n;
   GST_BUFFER_OFFSET_END (buffer) = n + 1;
-  fail_unless_equals_int (gst_harness_push (h, buffer), GST_FLOW_OK);
+  return gst_harness_push (h, buffer);
+}
+
+static void
+push_frame (GstHarness * h, guint64 n)
+{
+  fail_unless_equals_int (push_frame_of_size (h, n, FRAME_SIZE), GST_FLOW_OK);
 }
 
 /* A serialized event that says which frame it follows. */
@@ -404,7 +488,382 @@ GST_START_TEST (interpipe_serial_events_after_element_flush)
 }
 
 GST_END_TEST;
+
+/* On the consumer's source pad: a consumer slower than its producer. */
+static GstPadProbeReturn
+slow_probe (GstPad * pad, GstPadProbeInfo * info, gpointer user_data)
+{
+  g_usleep (2000);
+  return GST_PAD_PROBE_OK;
+}
+
+typedef struct
+{
+  const gchar *queue;
+  gboolean slow_consumer;
+  gboolean flush_first;
+} Repeat;
+
+static const Repeat repeats[] = {
+  /* A queue of one that makes the producer wait. While it waits to queue the
+   * buffer, the consumer takes the one queued before it, which is the same
+   * buffer. */
+  {BLOCKING_QUEUE, TRUE, FALSE},
+  /* A consumer that keeps up. On one processor it has each buffer before the
+   * push has returned, and the buffer does not tell it which push that is. */
+  {"", FALSE, FALSE},
+  /* The same once a flush has emptied the queue of that very buffer. */
+  {"", FALSE, TRUE},
+};
+
+/*
+ * A producer that sends the same buffer again and again, as one repeating a
+ * still frame does. Each event still goes between the two it was pushed
+ * between.
+ */
+GST_START_TEST (interpipe_serial_events_same_buffer_repeated)
+{
+  const Repeat *repeat = &repeats[__i__];
+  Fixture f;
+  GstBuffer *buffer;
+  GstPad *pad;
+  guint i, n, frames = 0, markers = 0;
+
+  fixture_setup (&f, "repeat_node", repeat->queue);
+
+  buffer = gst_harness_create_buffer (f.h, FRAME_SIZE);
+  GST_BUFFER_PTS (buffer) = REPEATED * FRAME_DURATION;
+  GST_BUFFER_DURATION (buffer) = FRAME_DURATION;
+  GST_BUFFER_OFFSET (buffer) = REPEATED;
+  GST_BUFFER_OFFSET_END (buffer) = REPEATED + 1;
+
+  if (repeat->slow_consumer) {
+    pad = gst_element_get_static_pad (f.isrc, "src");
+    gst_pad_add_probe (pad, GST_PAD_PROBE_TYPE_BUFFER, slow_probe, NULL, NULL);
+    gst_object_unref (pad);
+  }
+
+  if (repeat->flush_first) {
+    fail_unless_equals_int (gst_harness_push (f.h, gst_buffer_ref (buffer)),
+        GST_FLOW_OK);
+    fail_unless (gst_element_send_event (f.isrc,
+            gst_event_new_flush_start ()));
+    release_hold (f.o);
+    fail_unless (gst_element_send_event (f.isrc,
+            gst_event_new_flush_stop (TRUE)));
+  } else {
+    release_hold (f.o);
+  }
+
+  for (n = 1; n <= REPEATS; n++) {
+    fail_unless_equals_int (gst_harness_push (f.h, gst_buffer_ref (buffer)),
+        GST_FLOW_OK);
+    push_marker (f.h, n);
+  }
+  gst_buffer_unref (buffer);
+
+  /* The last event is due ahead of this one. */
+  push_frame_and_wait (f.h, f.isrc, f.o, REPEATED + 1);
+
+  g_mutex_lock (&f.o->lock);
+  for (i = 0; i < f.o->order->len; i++) {
+    guint64 item = g_array_index (f.o->order, guint64, i);
+
+    if (item == REPEATED) {
+      frames++;
+    } else if (item >= MARKER) {
+      fail_unless (item - MARKER == frames, "The event pushed after %u "
+          "frames came out after %u", (guint) (item - MARKER), frames);
+      markers++;
+    }
+  }
+  fail_unless_equals_int (frames, REPEATS);
+  fail_unless_equals_int (markers, REPEATS);
+  g_mutex_unlock (&f.o->lock);
+
+  fixture_teardown (&f);
+}
+
+GST_END_TEST;
+
+/* A producer on a thread of its own, for pushes that wait for room: two
+ * frames, or with large set a small one, a large one and two small ones,
+ * each followed by an event. Once it is let go it lets the consumer's
+ * streaming thread go too. */
+typedef struct
+{
+  Fixture *f;
+  gboolean large;
+} Producer;
+
+static gpointer
+push_frames_that_wait (gpointer data)
+{
+  Producer *producer = data;
+  Fixture *f = producer->f;
+  guint64 n = HOLD_AT + 1;
+
+  if (producer->large) {
+    push_frame (f->h, n);
+    push_marker (f->h, n++);
+    fail_unless_equals_int (push_frame_of_size (f->h, n, LARGE_FRAME_SIZE),
+        GST_FLOW_OK);
+    push_marker (f->h, n++);
+    push_frame (f->h, n);
+    push_marker (f->h, n++);
+    push_frame (f->h, n);
+  } else {
+    push_frame_of_size (f->h, n++, FRAME_SIZE);
+    push_frame_of_size (f->h, n, FRAME_SIZE);
+  }
+  release_hold (f->o);
+
+  return NULL;
+}
+
+/* Start that producer and give it time to fill the queue and to be waiting
+ * with the frame after the given number of them. */
+static GThread *
+start_blocked_producer (Producer * producer, guint queued)
+{
+  gint64 deadline = g_get_monotonic_time () + 10 * G_TIME_SPAN_SECOND;
+  GstAppSrc *appsrc = GST_APP_SRC (producer->f->isrc);
+  GThread *thread;
+
+  thread = g_thread_new ("producer", push_frames_that_wait, producer);
+  while (gst_app_src_get_current_level_buffers (appsrc) < queued) {
+    fail_unless (g_get_monotonic_time () < deadline,
+        "The producer did not fill the queue");
+    g_usleep (1000);
+  }
+  g_usleep (50 * 1000);
+
+  return thread;
+}
+
+/*
+ * A queue limited in bytes that holds a small frame and a large one is still
+ * full once the small one is taken out. The producer waiting for room must
+ * not keep the consumer from taking the large one too.
+ */
+GST_START_TEST (interpipe_blocked_producer_does_not_stall_the_consumer)
+{
+  Fixture f;
+  Producer producer = { &f, TRUE };
+  GThread *thread;
+  guint64 n;
+
+  fixture_setup (&f, "uneven_node", BLOCKING_BYTES);
+  thread = start_blocked_producer (&producer, 2);
+
+  release_hold (f.o);
+  g_thread_join (thread);
+  push_frame_and_wait (f.h, f.isrc, f.o, 20);
+
+  g_mutex_lock (&f.o->lock);
+  for (n = HOLD_AT + 1; n <= HOLD_AT + 3; n++)
+    check_marker (f.o, n);
+  g_mutex_unlock (&f.o->lock);
+
+  fixture_teardown (&f);
+}
+
+GST_END_TEST;
+
+/*
+ * A producer waiting for room in the queue holds on to the event sequence
+ * while it waits. A flush lets it go, and events keep their place after it.
+ */
+GST_START_TEST (interpipe_blocked_producer_released_by_flush)
+{
+  Fixture f;
+  Producer producer = { &f, FALSE };
+  GThread *thread;
+
+  fixture_setup (&f, "blocked_flush_node", BLOCKING_QUEUE);
+  thread = start_blocked_producer (&producer, 1);
+
+  fail_unless (gst_element_send_event (f.isrc, gst_event_new_flush_start ()));
+  g_thread_join (thread);
+  fail_unless (gst_element_send_event (f.isrc,
+          gst_event_new_flush_stop (TRUE)));
+
+  push_frame_and_wait (f.h, f.isrc, f.o, 20);
+  push_marker (f.h, 20);
+  push_frame_and_wait (f.h, f.isrc, f.o, 21);
+  push_frame_and_wait (f.h, f.isrc, f.o, 22);
+
+  g_mutex_lock (&f.o->lock);
+  check_marker (f.o, 20);
+  g_mutex_unlock (&f.o->lock);
+
+  fixture_teardown (&f);
+}
+
+GST_END_TEST;
+
+/*
+ * So does stopping the element, well before the held streaming thread gives
+ * up waiting by itself.
+ */
+GST_START_TEST (interpipe_blocked_producer_released_by_stop)
+{
+  Fixture f;
+  Producer producer = { &f, FALSE };
+  GThread *thread;
+  gint64 start;
+
+  fixture_setup (&f, "blocked_stop_node", BLOCKING_QUEUE);
+  thread = start_blocked_producer (&producer, 1);
+
+  start = g_get_monotonic_time ();
+  fail_if (GST_STATE_CHANGE_FAILURE ==
+      gst_element_set_state (f.consumer, GST_STATE_NULL));
+  g_thread_join (thread);
+  fail_unless (g_get_monotonic_time () - start < 5 * G_TIME_SPAN_SECOND,
+      "Stopping the element did not let the waiting producer go");
+
+  fixture_teardown (&f);
+}
+
+GST_END_TEST;
+
+static const gchar *signalling_queues[] = {
+  "emit-signals=true max-buffers=1 max-bytes=0 max-time=0",
+  "emit-signals=true max-buffers=1 max-bytes=0 max-time=0 block=true",
+  "emit-signals=true max-buffers=1 max-bytes=0 max-time=0 "
+      "leaky-type=downstream",
+};
+
+/* Runs on the producer's thread, inside its push. */
+static void
+flush_on_enough_data (GstElement * isrc, gpointer user_data)
+{
+  Fixture *f = user_data;
+
+  g_signal_handlers_disconnect_by_func (isrc, flush_on_enough_data, f);
+  fail_unless (gst_element_send_event (isrc, gst_event_new_flush_start ()));
+  release_hold (f->o);
+  fail_unless (gst_element_send_event (isrc, gst_event_new_flush_stop (TRUE)));
+}
+
+/*
+ * An application can answer the queue's enough-data signal with a flush. That
+ * flush comes from inside the push that found the queue full, and must not
+ * wait for it.
+ */
+GST_START_TEST (interpipe_flush_from_inside_a_push)
+{
+  Fixture f;
+  gchar *node_name;
+
+  node_name = g_strdup_printf ("signalling_node_%d", __i__);
+  fixture_setup (&f, node_name, signalling_queues[__i__]);
+  g_free (node_name);
+
+  /* An event before the frame whose push flushes, and one right behind it,
+   * with no time for the consumer to catch up in between. */
+  push_frame (f.h, HOLD_AT + 1);
+  push_marker (f.h, HOLD_AT + 1);
+  g_signal_connect (f.isrc, "enough-data", G_CALLBACK (flush_on_enough_data),
+      &f);
+  push_frame (f.h, HOLD_AT + 2);
+  push_marker (f.h, HOLD_AT + 2);
+  fail_unless_equals_int (g_signal_handler_find (f.isrc, G_SIGNAL_MATCH_DATA,
+          0, 0, NULL, NULL, &f), 0);
+
+  push_frame_and_wait (f.h, f.isrc, f.o, 20);
+  push_marker (f.h, 20);
+  push_frame_and_wait (f.h, f.isrc, f.o, 21);
+  push_frame_and_wait (f.h, f.isrc, f.o, 22);
+
+  g_mutex_lock (&f.o->lock);
+  fail_unless (index_of (f.o->order, HOLD_AT + 1) < 0,
+      "A frame queued before the flush came out after it");
+  fail_unless (index_of (f.o->order, HOLD_AT + 2) >= 0,
+      "The frame whose push flushed did not come out");
+  check_marker (f.o, HOLD_AT + 1);
+  check_marker (f.o, HOLD_AT + 2);
+  check_marker (f.o, 20);
+  g_mutex_unlock (&f.o->lock);
+
+  fixture_teardown (&f);
+}
+
+GST_END_TEST;
 #endif
+
+#if GST_CHECK_VERSION (1, 28, 0)
+/* Runs on the producer's thread, inside its push, when the queue has dropped
+ * the frame before: let the consumer go, and give it time to be waiting for
+ * the frame being pushed. */
+static void
+on_dropped (GObject * object, GParamSpec * pspec, gpointer user_data)
+{
+  release_hold (user_data);
+  g_usleep (20 * 1000);
+}
+
+/*
+ * A leaky queue of one and a consumer that keeps up: it takes each frame the
+ * moment it is queued, before the push has returned, and the first of them
+ * right after the queue dropped one. Each event still goes between the two
+ * frames it was pushed between.
+ */
+GST_START_TEST (interpipe_serial_events_leaky_queue_of_one)
+{
+  Fixture f;
+  gulong id;
+  guint n;
+
+  fixture_setup (&f, "queue_of_one_node", "silent=false max-buffers=1 "
+      "max-bytes=0 max-time=0 leaky-type=downstream");
+
+  /* The event behind the frame that is dropped goes ahead of the next. */
+  push_frame (f.h, HOLD_AT + 1);
+  push_marker (f.h, HOLD_AT + 1);
+  id = g_signal_connect (f.isrc, "notify::dropped", G_CALLBACK (on_dropped),
+      f.o);
+  push_frame (f.h, HOLD_AT + 2);
+  g_signal_handler_disconnect (f.isrc, id);
+
+  for (n = HOLD_AT + 3; n < HOLD_AT + 3 + REPEATS; n++) {
+    push_marker (f.h, n - 1);
+    push_frame_and_wait (f.h, f.isrc, f.o, n);
+  }
+
+  g_mutex_lock (&f.o->lock);
+  fail_unless (f.o->released, "The queue dropped no frame");
+  fail_unless (index_of (f.o->order, HOLD_AT + 1) < 0);
+  for (n = HOLD_AT + 1; n < HOLD_AT + 2 + REPEATS; n++)
+    check_marker (f.o, n);
+  g_mutex_unlock (&f.o->lock);
+
+  fixture_teardown (&f);
+}
+
+GST_END_TEST;
+#endif
+
+static void
+add_cases (TCase * tc)
+{
+#if GST_CHECK_VERSION (1, 20, 0)
+  tcase_add_loop_test (tc, interpipe_serial_events_leaky_queue, 0,
+      G_N_ELEMENTS (queue_limits));
+  tcase_add_test (tc, interpipe_serial_events_after_element_flush);
+  tcase_add_loop_test (tc, interpipe_serial_events_same_buffer_repeated, 0,
+      G_N_ELEMENTS (repeats));
+  tcase_add_test (tc, interpipe_blocked_producer_does_not_stall_the_consumer);
+  tcase_add_test (tc, interpipe_blocked_producer_released_by_flush);
+  tcase_add_test (tc, interpipe_blocked_producer_released_by_stop);
+  tcase_add_loop_test (tc, interpipe_flush_from_inside_a_push, 0,
+      G_N_ELEMENTS (signalling_queues));
+#endif
+#if GST_CHECK_VERSION (1, 28, 0)
+  tcase_add_test (tc, interpipe_serial_events_leaky_queue_of_one);
+#endif
+}
 
 static Suite *
 gst_interpipe_suite (void)
@@ -413,10 +872,14 @@ gst_interpipe_suite (void)
   TCase *tc = tcase_create ("leaky_queue_events");
 
   suite_add_tcase (suite, tc);
-#if GST_CHECK_VERSION (1, 20, 0)
-  tcase_add_loop_test (tc, interpipe_serial_events_leaky_queue, 0,
-      G_N_ELEMENTS (queue_limits));
-  tcase_add_test (tc, interpipe_serial_events_after_element_flush);
+  add_cases (tc);
+
+#if defined (__linux__) && GST_CHECK_VERSION (1, 20, 0)
+  find_cpus ();
+  tc = tcase_create ("leaky_queue_events_one_cpu");
+  suite_add_tcase (suite, tc);
+  tcase_add_checked_fixture (tc, run_on_one_cpu, run_on_all_cpus);
+  add_cases (tc);
 #endif
 
   return suite;
