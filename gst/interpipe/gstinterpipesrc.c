@@ -210,8 +210,8 @@ struct _GstInterPipeSrc
    * create() can have a buffer before the push that queued it has returned.
    * pushing is set while a push is under way and not counted, with what its
    * buffer is known by in pushing_id. pushing_repeated says that the buffer
-   * of the push before it, in queued_id, is known by the same, so that
-   * taking one cannot be told from taking the other. flushes counts the
+   * of the push before it, in queued_id, has the same memory, so that taking
+   * one cannot be told from taking the other for certain. flushes counts the
    * flushes sent to the element, for a push to know that one went by. */
   GQueue *pending_serial_events;
   guint64 buffers_queued;
@@ -784,9 +784,10 @@ gst_inter_pipe_src_event (GstBaseSrc * base, GstEvent * event)
   return basesrc_class->event (base, event);
 }
 
-/* Whether two buffers are known by the same. With do-timestamp appsrc sets
- * the timestamps of what it hands out, so they tell nothing. Takes the object
- * lock. */
+#if GST_CHECK_VERSION (1, 20, 0)
+/* Whether a buffer taken out of the queue is known by the same as the one of
+ * a push. With do-timestamp appsrc sets the timestamps of what it hands out,
+ * so they tell nothing. Takes the object lock. */
 static gboolean
 gst_inter_pipe_src_same_buffer (GstInterPipeSrc * src,
     const GstInterPipeSrcBufferId * a, const GstInterPipeSrcBufferId * b)
@@ -800,7 +801,6 @@ gst_inter_pipe_src_same_buffer (GstInterPipeSrc * src,
   return a->pts == b->pts && a->dts == b->dts;
 }
 
-#if GST_CHECK_VERSION (1, 20, 0)
 /* leaky-type=upstream: of the buffers counted as queued, only so many were
  * accepted. The others were refused and never were in the sequence: they stop
  * counting, and an event forwarded after one follows the last buffer
@@ -852,7 +852,8 @@ gst_inter_pipe_src_forget_refused_buffers (GstInterPipeSrc * src,
  *
  * - The buffer taken is the one of that push: it is known by the same and
  *   nothing is queued behind it. That is certain unless the buffer of the
- *   push before it is known by the same too, or was pushed again after one
+ *   push before it has the same memory, as the same buffer sent again has
+ *   and a copy of it with other timestamps, or was pushed again after one
  *   that a queue with leaky-type=upstream refused.
  * - The place would otherwise be one that was taken before.
  *
@@ -860,9 +861,10 @@ gst_inter_pipe_src_forget_refused_buffers (GstInterPipeSrc * src,
  * wrong when the queue is leaky-type=downstream and the push has dropped a
  * buffer while its own is still queued behind others. It can also be wrong
  * when buffers_taken is, or when the buffer of the push is not recognised:
- * because the one before it is known by the same (leaky-type=downstream goes
+ * because the one before it has the same memory (leaky-type=downstream goes
  * by the match all the same, which is then wrong if the push has queued
- * nothing yet), or because appsrc copied it and its memory is not shared.
+ * nothing yet), because its timestamps were written between the push and
+ * here, or because appsrc copied it and its memory is not shared.
  *
  * The queue also goes on changing between create() taking the buffer and
  * this call, and a buffer queued, dropped or refused in that time, or a push
@@ -871,6 +873,14 @@ gst_inter_pipe_src_forget_refused_buffers (GstInterPipeSrc * src,
  * Any of these sends an event next to the buffer one buffer early or late.
  * It ends with the next buffer whose place is certain: one taken with no
  * push under way, or the one of the push under way, recognised.
+ *
+ * All of it goes by the number of buffers appsrc says it holds. Before
+ * GStreamer 1.24.10 a queue with leaky-type=downstream can say too many: the
+ * first buffer handed out after a drop is copied if it is not writable, to
+ * be marked as a discontinuity, and is then taken off the count through the
+ * pointer to the buffer the copy replaced, which may be gone. A buffer left
+ * on the count stays there, so on those versions events can come out late
+ * with that queue and go on doing so.
  *
  * Called from create() with serial_events_lock held. */
 static void
@@ -1385,8 +1395,14 @@ gst_inter_pipe_src_push_buffer (GstInterPipeIListener * iface,
   g_mutex_lock (&src->serial_events_lock);
   src->pushing = TRUE;
   gst_inter_pipe_src_identify_buffer (buffer, &src->pushing_id);
-  src->pushing_repeated = gst_inter_pipe_src_same_buffer (src,
-      &src->pushing_id, &src->queued_id);
+  /* By the memory alone. The timestamps of a buffer sent again need not be
+   * what they were a push ago: the base class gives the first buffer after a
+   * live element starts playing a timestamp if it has none, and writes it to
+   * the buffer the producer still holds. Taking two buffers for the same
+   * when they are not only costs the certainty, as it does for buffers
+   * without memory, which all count as the same. Taking them for different
+   * when they are the same misplaces every event from there on. */
+  src->pushing_repeated = src->pushing_id.memory == src->queued_id.memory;
   flushes = src->flushes;
   g_mutex_unlock (&src->serial_events_lock);
 

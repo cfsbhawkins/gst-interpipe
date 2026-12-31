@@ -335,14 +335,14 @@ typedef struct
   Order *o;
 } Fixture;
 
+/* A playing consumer and its node, with nothing pushed yet. */
 static void
-fixture_setup (Fixture * f, const gchar * node_name, const gchar * queue_limit)
+fixture_start (Fixture * f, const gchar * node_name, const gchar * queue_limit)
 {
   GstElement *element;
   GstPad *pad;
   GError *error = NULL;
   gchar *desc;
-  guint64 n;
 
   f->o = order_new ();
 
@@ -375,6 +375,14 @@ fixture_setup (Fixture * f, const gchar * node_name, const gchar * queue_limit)
   g_object_set (f->node, "sync", FALSE, NULL);
   f->h = gst_harness_new_with_element (f->node, "sink", NULL);
   gst_harness_set_src_caps_str (f->h, FRAME_CAPS);
+}
+
+static void
+fixture_setup (Fixture * f, const gchar * node_name, const gchar * queue_limit)
+{
+  guint64 n;
+
+  fixture_start (f, node_name, queue_limit);
 
   /* The consumer's streaming thread stops on frame HOLD_AT, which it has
    * taken out of the queue. What follows stays queued. */
@@ -497,23 +505,57 @@ slow_probe (GstPad * pad, GstPadProbeInfo * info, gpointer user_data)
   return GST_PAD_PROBE_OK;
 }
 
+/* On the consumer's source pad: a consumer that takes its time over an event
+ * the producer sent ahead of its first buffer, until the test lets it go.
+ * The event goes out ahead of that buffer, which the element has taken by
+ * then and the base class has not given a timestamp yet. */
+static GstPadProbeReturn
+slow_start_probe (GstPad * pad, GstPadProbeInfo * info, gpointer user_data)
+{
+  Order *o = user_data;
+  GstEvent *event = GST_PAD_PROBE_INFO_EVENT (info);
+  gint64 deadline;
+
+  if (GST_EVENT_TYPE (event) != GST_EVENT_CUSTOM_DOWNSTREAM
+      || !gst_event_has_name (event, "start"))
+    return GST_PAD_PROBE_OK;
+
+  deadline = g_get_monotonic_time () + 10 * G_TIME_SPAN_SECOND;
+  g_mutex_lock (&o->lock);
+  while (!o->released)
+    if (!g_cond_wait_until (&o->cond, &o->lock, deadline))
+      break;
+  g_mutex_unlock (&o->lock);
+
+  /* Time for the producer to be sending the buffer a third time. */
+  g_usleep (10000);
+
+  return GST_PAD_PROBE_REMOVE;
+}
+
 typedef struct
 {
   const gchar *queue;
   gboolean slow_consumer;
   gboolean flush_first;
+  gboolean untimed;
 } Repeat;
 
 static const Repeat repeats[] = {
   /* A queue of one that makes the producer wait. While it waits to queue the
    * buffer, the consumer takes the one queued before it, which is the same
    * buffer. */
-  {BLOCKING_QUEUE, TRUE, FALSE},
+  {BLOCKING_QUEUE, TRUE, FALSE, FALSE},
   /* A consumer that keeps up. On one processor it has each buffer before the
    * push has returned, and the buffer does not tell it which push that is. */
-  {"", FALSE, FALSE},
+  {"", FALSE, FALSE, FALSE},
   /* The same once a flush has emptied the queue of that very buffer. */
-  {"", FALSE, TRUE},
+  {"", FALSE, TRUE, FALSE},
+  /* A buffer without timestamps, the first one the consumer gets. A live
+   * source gives that one a timestamp and writes it to the buffer, which the
+   * producer has sent again by then and goes on sending: the same buffer,
+   * and not what it was a push ago. */
+  {BLOCKING_QUEUE, TRUE, FALSE, TRUE},
 };
 
 /*
@@ -529,29 +571,38 @@ GST_START_TEST (interpipe_serial_events_same_buffer_repeated)
   GstPad *pad;
   guint i, n, frames = 0, markers = 0;
 
-  fixture_setup (&f, "repeat_node", repeat->queue);
+  if (repeat->untimed)
+    fixture_start (&f, "repeat_node", repeat->queue);
+  else
+    fixture_setup (&f, "repeat_node", repeat->queue);
 
   buffer = gst_harness_create_buffer (f.h, FRAME_SIZE);
-  GST_BUFFER_PTS (buffer) = REPEATED * FRAME_DURATION;
+  if (!repeat->untimed)
+    GST_BUFFER_PTS (buffer) = REPEATED * FRAME_DURATION;
   GST_BUFFER_DURATION (buffer) = FRAME_DURATION;
   GST_BUFFER_OFFSET (buffer) = REPEATED;
   GST_BUFFER_OFFSET_END (buffer) = REPEATED + 1;
 
-  if (repeat->slow_consumer) {
-    pad = gst_element_get_static_pad (f.isrc, "src");
+  pad = gst_element_get_static_pad (f.isrc, "src");
+  if (repeat->slow_consumer)
     gst_pad_add_probe (pad, GST_PAD_PROBE_TYPE_BUFFER, slow_probe, NULL, NULL);
-    gst_object_unref (pad);
+  if (repeat->untimed) {
+    gst_pad_add_probe (pad, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM,
+        slow_start_probe, f.o, NULL);
+    fail_unless (gst_harness_push_event (f.h,
+            gst_event_new_custom (GST_EVENT_CUSTOM_DOWNSTREAM,
+                gst_structure_new_empty ("start"))));
   }
+  gst_object_unref (pad);
 
   if (repeat->flush_first) {
     fail_unless_equals_int (gst_harness_push (f.h, gst_buffer_ref (buffer)),
         GST_FLOW_OK);
-    fail_unless (gst_element_send_event (f.isrc,
-            gst_event_new_flush_start ()));
+    fail_unless (gst_element_send_event (f.isrc, gst_event_new_flush_start ()));
     release_hold (f.o);
     fail_unless (gst_element_send_event (f.isrc,
             gst_event_new_flush_stop (TRUE)));
-  } else {
+  } else if (!repeat->untimed) {
     release_hold (f.o);
   }
 
@@ -559,6 +610,10 @@ GST_START_TEST (interpipe_serial_events_same_buffer_repeated)
     fail_unless_equals_int (gst_harness_push (f.h, gst_buffer_ref (buffer)),
         GST_FLOW_OK);
     push_marker (f.h, n);
+    /* The consumer has the first buffer and has not got past the event
+     * ahead of it. Let it go once the buffer has been sent a second time. */
+    if (repeat->untimed && n == 2)
+      release_hold (f.o);
   }
   gst_buffer_unref (buffer);
 
