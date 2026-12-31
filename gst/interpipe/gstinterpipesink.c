@@ -148,6 +148,10 @@ struct _GstInterPipeSink
    * remove_listener. Guarded by listeners_mutex. */
   GHashTable *awaiting_caps;
 
+  /* Whether the serialized event being handled is a caps event. Set and read
+   * on the streaming thread only. */
+  gboolean handling_caps;
+
   GMutex listeners_mutex;
 };
 
@@ -241,6 +245,7 @@ gst_inter_pipe_sink_init (GstInterPipeSink * sink)
   sink->preroll_buffer = NULL;
   sink->preroll_listeners = NULL;
   sink->awaiting_caps = g_hash_table_new (g_direct_hash, g_direct_equal);
+  sink->handling_caps = FALSE;
 
   /* These change how long after its running time this sink hands a buffer
    * over, which listeners report as latency. */
@@ -774,6 +779,11 @@ gst_inter_pipe_sink_event (GstBaseSink * base, GstEvent * event)
         (gpointer) data_array);
   }
   g_mutex_unlock (&sink->listeners_mutex);
+
+  /* For gst_inter_pipe_sink_new_event, which is not told what the event is. */
+  if (GST_EVENT_IS_SERIALIZED (event))
+    sink->handling_caps = GST_EVENT_TYPE (event) == GST_EVENT_CAPS;
+
   return GST_BASE_SINK_CLASS (gst_inter_pipe_sink_parent_class)->event (base,
       event);
 }
@@ -1292,6 +1302,21 @@ static gboolean
 gst_inter_pipe_sink_new_event (GstAppSink * asink, gpointer data)
 {
   GstMiniObject *object;
+  gboolean handled = FALSE;
+
+  /* appsink leaves its new-serialized-event signal to whoever sets this
+   * callback. An application that asked for signals may take the event out
+   * in its handler, and may return TRUE to say that it has handled it. As
+   * with a plain appsink, the base sink then does not act on the event. The
+   * listeners have been sent it by now either way. What the handler leaves
+   * in the queue is taken out below. */
+  if (gst_app_sink_get_emit_signals (asink))
+    g_signal_emit_by_name (asink, "new-serialized-event", &handled);
+
+  /* Caps are the exception. The listeners get them from set_caps, which the
+   * base sink calls, so that has to happen whatever the handler says. */
+  if (GST_INTER_PIPE_SINK (asink)->handling_caps)
+    handled = FALSE;
 
   while ((object = gst_app_sink_try_pull_object (asink, 0))) {
     /* Every sample is pulled as it is rendered, so these are events. Should
@@ -1303,8 +1328,9 @@ gst_inter_pipe_sink_new_event (GstAppSink * asink, gpointer data)
       gst_mini_object_unref (object);
   }
 
-  /* Not handled: the base sink still has to act on the event. */
-  return FALSE;
+  /* Unless the application handled it, the base sink still has to act on
+   * the event. */
+  return handled;
 }
 #endif
 
