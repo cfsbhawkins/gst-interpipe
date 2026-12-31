@@ -32,6 +32,8 @@ GST_PLUGIN_PATH=build/gst/interpipe gst-inspect-1.0 interpipesrc
 
 External deps: `gstreamer-app-1.0` and `gstreamer-check-1.0` (>= 1.0.5).
 
+A workflow ([.github/workflows/check.yml](.github/workflows/check.yml)) is set up for every pull request, on GStreamer 1.24 (Ubuntu 24.04, x86_64 and arm64) and on the newest packaged GStreamer (Debian testing): the Meson build with warnings as errors, the tests, the tests under valgrind, and the Autotools build with `make check`. Do not count on it having run: check the pull request, and run both build systems yourself before pushing. Autotools compiles with `-Werror` where a plain Meson build only warns.
+
 ## Architecture
 
 The core decouples sinks from sources through a global registry plus two GInterfaces. Read these together — the indirection only makes sense as a set:

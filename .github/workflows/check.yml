@@ -1,0 +1,107 @@
+name: check
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.container }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # GStreamer 1.24. test_stream_sync_retiming does not pass on
+          # anything older.
+          - name: Ubuntu 24.04, x86_64
+            runner: ubuntu-24.04
+          - name: Ubuntu 24.04, arm64
+            runner: ubuntu-24.04-arm
+          # The newest GStreamer a distribution packages. This one moves.
+          - name: Debian testing, x86_64
+            runner: ubuntu-24.04
+            container: debian:testing
+
+    steps:
+      # Before the checkout: without git it would fetch an archive, and the
+      # Autotools build and the valgrind suppressions need the submodule.
+      - name: Install the build tools and GStreamer
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          if [ "$(id -u)" = 0 ]; then SUDO=; else SUDO=sudo; fi
+          $SUDO apt-get update
+          $SUDO apt-get install -y --no-install-recommends \
+            ca-certificates git build-essential pkg-config \
+            meson ninja-build \
+            autoconf automake libtool autopoint gettext gtk-doc-tools \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+            gstreamer1.0-tools valgrind
+          echo "GStreamer $(pkg-config --modversion gstreamer-1.0)," \
+            "Meson $(meson --version), $(valgrind --version)"
+
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+          persist-credentials: false
+
+      - name: Meson build, warnings as errors
+        id: build
+        run: |
+          meson setup _build -Denable-gtk-doc=false -Dwerror=true
+          ninja -C _build
+
+      - name: Meson tests
+        id: tests
+        run: meson test -C _build --no-rebuild --print-errorlogs
+
+      # Every test but the four whose own pipelines are known to leak, and
+      # the one that is a shell script. Fair scheduling keeps a busy thread
+      # from starving the others, which hangs test_get_caps without it.
+      - name: Meson tests under valgrind
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          CK_FORK: "no"
+          G_SLICE: always-malloc
+          G_DEBUG: gc-friendly
+        run: |
+          tests=$(meson test -C _build --list | sed 's/.*[: ]//' | grep -v -x \
+            -e test_lists \
+            -e gst_test_invalid_caps \
+            -e gst_test_out_of_bounds_events \
+            -e gst_test_out_of_bounds_upstream_events \
+            -e gst_test_reconfigure_event)
+          meson test -C _build --no-rebuild --print-errorlogs -t 20 \
+            --wrap="valgrind --error-exitcode=1 --fair-sched=yes --leak-check=full --errors-for-leak-kinds=definite --show-leak-kinds=definite --num-callers=30 --suppressions=$PWD/common/gst.supp" \
+            $tests
+
+      - name: Autotools build and make check
+        if: ${{ !cancelled() }}
+        run: |
+          NOCONFIGURE=1 ./autogen.sh
+          ./configure --disable-gtk-doc
+          make -j"$(nproc)"
+          make check
+
+      - name: Keep the logs of a failed run
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: logs-${{ strategy.job-index }}
+          path: |
+            _build/meson-logs/
+            tests/check/*.log
+            tests/check/gst/*.log
+          if-no-files-found: ignore

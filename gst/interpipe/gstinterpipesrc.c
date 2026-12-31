@@ -101,6 +101,8 @@ static gboolean gst_inter_pipe_src_start (GstBaseSrc * base);
 static gboolean gst_inter_pipe_src_stop (GstBaseSrc * base);
 static gboolean gst_inter_pipe_src_negotiate (GstBaseSrc * base);
 static gboolean gst_inter_pipe_src_event (GstBaseSrc * base, GstEvent * event);
+static gboolean gst_inter_pipe_src_send_event (GstElement * element,
+    GstEvent * event);
 static gboolean gst_inter_pipe_src_query (GstBaseSrc * base, GstQuery * query);
 static GstClockTime gst_inter_pipe_src_node_latency (GstInterPipeSrc * src);
 static void gst_inter_pipe_src_request_latency_recalculation (GstInterPipeSrc *
@@ -148,6 +150,17 @@ typedef struct
   guint64 after;
 } GstInterPipeSrcSerialEvent;
 
+/* What a buffer in the appsrc queue is known by. Not its address: appsrc
+ * hands out a copy of a buffer it has to mark as a discontinuity, which it
+ * does after dropping one, or to timestamp. The copy shares the memory. No
+ * reference is kept, the memory is only compared. */
+typedef struct
+{
+  gconstpointer memory;
+  GstClockTime pts;
+  GstClockTime dts;
+} GstInterPipeSrcBufferId;
+
 struct _GstInterPipeSrc
 {
   GstAppSrc parent;
@@ -182,13 +195,32 @@ struct _GstInterPipeSrc
    * serial_events_lock because they are queued from the node's streaming
    * thread and drained from this element's. An event must reach downstream
    * after the buffers the node forwarded before it and before the ones it
-   * forwarded after it. Buffers wait in the appsrc queue, so the two counters
-   * below place each event in that sequence: buffers_queued counts buffers
-   * this element put in the appsrc queue, buffers_taken counts buffers
-   * create() took out of it. */
+   * forwarded after it. Buffers wait in the appsrc queue, so each has a
+   * place in a sequence, and an event is queued with the place of the buffer
+   * it follows.
+   *
+   * buffers_queued is the place of the last buffer this element put in the
+   * appsrc queue. The thread that pushes them counts it up, once a push has
+   * returned. Only a queue with leaky-type=upstream has create() correct it:
+   * that queue reports a push as successful when it refused the buffer, so
+   * the count is brought to what the queue did accept. buffers_taken is the
+   * place of the last buffer create() took out, worked out by
+   * gst_inter_pipe_src_place_taken_buffer.
+   *
+   * create() can have a buffer before the push that queued it has returned.
+   * pushing is set while a push is under way and not counted, with what its
+   * buffer is known by in pushing_id. pushing_repeated says that the buffer
+   * of the push before it, in queued_id, has the same memory, so that taking
+   * one cannot be told from taking the other for certain. flushes counts the
+   * flushes sent to the element, for a push to know that one went by. */
   GQueue *pending_serial_events;
   guint64 buffers_queued;
   guint64 buffers_taken;
+  gboolean pushing;
+  gboolean pushing_repeated;
+  GstInterPipeSrcBufferId pushing_id;
+  GstInterPipeSrcBufferId queued_id;
+  guint flushes;
   GMutex serial_events_lock;
 
   /* Block switch */
@@ -295,12 +327,31 @@ gst_inter_pipe_src_class_init (GstInterPipeSrcClass * klass)
           "Accept end-of-stream events from the node being listened to",
           TRUE, G_PARAM_WRITABLE | G_PARAM_STATIC_STRINGS));
 
+  element_class->send_event = GST_DEBUG_FUNCPTR (gst_inter_pipe_src_send_event);
+
   basesrc_class->start = GST_DEBUG_FUNCPTR (gst_inter_pipe_src_start);
   basesrc_class->stop = GST_DEBUG_FUNCPTR (gst_inter_pipe_src_stop);
   basesrc_class->negotiate = GST_DEBUG_FUNCPTR (gst_inter_pipe_src_negotiate);
   basesrc_class->event = GST_DEBUG_FUNCPTR (gst_inter_pipe_src_event);
   basesrc_class->create = GST_DEBUG_FUNCPTR (gst_inter_pipe_src_create);
   basesrc_class->query = GST_DEBUG_FUNCPTR (gst_inter_pipe_src_query);
+}
+
+static void
+gst_inter_pipe_src_identify_buffer (GstBuffer * buffer,
+    GstInterPipeSrcBufferId * id)
+{
+  id->memory = NULL;
+  id->pts = GST_CLOCK_TIME_NONE;
+  id->dts = GST_CLOCK_TIME_NONE;
+
+  if (buffer == NULL)
+    return;
+
+  if (gst_buffer_n_memory (buffer) > 0)
+    id->memory = gst_buffer_peek_memory (buffer, 0);
+  id->pts = GST_BUFFER_PTS (buffer);
+  id->dts = GST_BUFFER_DTS (buffer);
 }
 
 static void
@@ -316,6 +367,11 @@ gst_inter_pipe_src_init (GstInterPipeSrc * src)
   src->pending_serial_events = g_queue_new ();
   src->buffers_queued = 0;
   src->buffers_taken = 0;
+  src->pushing = FALSE;
+  src->pushing_repeated = FALSE;
+  gst_inter_pipe_src_identify_buffer (NULL, &src->pushing_id);
+  gst_inter_pipe_src_identify_buffer (NULL, &src->queued_id);
+  src->flushes = 0;
   g_mutex_init (&src->serial_events_lock);
   src->block_switch = FALSE;
   src->allow_renegotiation = TRUE;
@@ -728,6 +784,240 @@ gst_inter_pipe_src_event (GstBaseSrc * base, GstEvent * event)
   return basesrc_class->event (base, event);
 }
 
+#if GST_CHECK_VERSION (1, 20, 0)
+/* Whether a buffer taken out of the queue is known by the same as the one of
+ * a push. With do-timestamp appsrc sets the timestamps of what it hands out,
+ * so they tell nothing. Takes the object lock. */
+static gboolean
+gst_inter_pipe_src_same_buffer (GstInterPipeSrc * src,
+    const GstInterPipeSrcBufferId * a, const GstInterPipeSrcBufferId * b)
+{
+  if (a->memory != b->memory)
+    return FALSE;
+
+  if (gst_base_src_get_do_timestamp (GST_BASE_SRC (src)))
+    return TRUE;
+
+  return a->pts == b->pts && a->dts == b->dts;
+}
+
+/* leaky-type=upstream: of the buffers counted as queued, only so many were
+ * accepted. The others were refused and never were in the sequence: they stop
+ * counting, and an event forwarded after one follows the last buffer
+ * accepted. Called with serial_events_lock held. */
+static void
+gst_inter_pipe_src_forget_refused_buffers (GstInterPipeSrc * src,
+    guint64 accepted)
+{
+  GList *l;
+
+  if (src->buffers_queued <= accepted)
+    return;
+
+  GST_DEBUG_OBJECT (src, "The queue refused %" G_GUINT64_FORMAT
+      " incoming buffers", src->buffers_queued - accepted);
+  src->buffers_queued = accepted;
+  for (l = src->pending_serial_events->head; l != NULL; l = l->next) {
+    GstInterPipeSrcSerialEvent *pending = l->data;
+
+    pending->after = MIN (pending->after, src->buffers_queued);
+  }
+}
+#endif
+
+/* Works out the place in the sequence of the buffer create() has just taken
+ * out of the appsrc queue, which decides the events to send ahead of it.
+ *
+ * Counting the buffers taken is not enough, because buffers leave the queue
+ * without passing through create(): a leaky-type drops one when a queue limit
+ * is reached and reports the push as successful, and a flush sent to the
+ * element empties the queue. Every event behind such a buffer would be sent
+ * one buffer late, or not at all once the stream ends.
+ *
+ * What the queue loses, it loses at one end, and the leaky type tells which:
+ *
+ * - leaky-type=upstream refuses the incoming buffer, the newest one. The
+ *   buffers that come out are consecutive, so this one follows the last, and
+ *   the refused ones stop counting as queued: buffers_queued is brought to
+ *   the buffers taken and those still queued. It is only lowered while a
+ *   push under way may account for the difference.
+ * - Otherwise the oldest buffers go, by leaky-type=downstream or by a flush.
+ *   The queue then holds the newest ones without a gap, and the buffer taken
+ *   is the one before those: its place is buffers_queued less the buffers
+ *   still queued.
+ *
+ * A push under way has not been counted in buffers_queued, and its buffer
+ * may be in the queue already, or be the one taken. Then the place is one
+ * more. Two things tell:
+ *
+ * - The buffer taken is the one of that push: it is known by the same and
+ *   nothing is queued behind it. That is certain unless the buffer of the
+ *   push before it has the same memory, as the same buffer sent again has
+ *   and a copy of it with other timestamps, or was pushed again after one
+ *   that a queue with leaky-type=upstream refused.
+ * - The place would otherwise be one that was taken before.
+ *
+ * Failing both, the push is taken not to have queued its buffer yet. That is
+ * wrong when the queue is leaky-type=downstream and the push has dropped a
+ * buffer while its own is still queued behind others. It can also be wrong
+ * when buffers_taken is, or when the buffer of the push is not recognised:
+ * because the one before it has the same memory (leaky-type=downstream goes
+ * by the match all the same, which is then wrong if the push has queued
+ * nothing yet), because its timestamps were written between the push and
+ * here, or because appsrc copied it and its memory is not shared.
+ *
+ * The queue also goes on changing between create() taking the buffer and
+ * this call, and a buffer queued, dropped or refused in that time, or a push
+ * counted, is taken to have come before the buffer.
+ *
+ * Any of these sends an event next to the buffer one buffer early or late.
+ * It ends with the next buffer whose place is certain: one taken with no
+ * push under way, or the one of the push under way, recognised.
+ *
+ * All of it goes by the number of buffers appsrc says it holds. Before
+ * GStreamer 1.24.10 a queue with leaky-type=downstream can say too many: the
+ * first buffer handed out after a drop is copied if it is not writable, to
+ * be marked as a discontinuity, and is then taken off the count through the
+ * pointer to the buffer the copy replaced, which may be gone. A buffer left
+ * on the count stays there, so on those versions events can come out late
+ * with that queue and go on doing so.
+ *
+ * Called from create() with serial_events_lock held. */
+static void
+gst_inter_pipe_src_place_taken_buffer (GstInterPipeSrc * src,
+    GstBuffer * taken)
+{
+#if GST_CHECK_VERSION (1, 20, 0)
+  GstAppSrc *appsrc = GST_APP_SRC (src);
+  guint64 level = gst_app_src_get_current_level_buffers (appsrc);
+  GstAppLeakyType leaky = gst_app_src_get_leaky_type (appsrc);
+  gboolean took_pushing = FALSE;
+  guint64 place;
+
+  if (src->pushing && level == 0) {
+    GstInterPipeSrcBufferId id;
+
+    gst_inter_pipe_src_identify_buffer (taken, &id);
+    took_pushing = gst_inter_pipe_src_same_buffer (src, &id, &src->pushing_id);
+  }
+
+  if (leaky == GST_APP_LEAKY_TYPE_UPSTREAM) {
+    guint64 accepted;
+
+    src->buffers_taken++;
+    accepted = src->buffers_taken + level;
+    if (took_pushing && !src->pushing_repeated) {
+      /* The buffer of the push under way is accepted and not counted. */
+      accepted--;
+      src->buffers_queued = MAX (src->buffers_queued, accepted);
+    } else if (!src->pushing) {
+      /* Every push is counted, so no less than this were accepted. */
+      src->buffers_queued = MAX (src->buffers_queued, accepted);
+    }
+    gst_inter_pipe_src_forget_refused_buffers (src, accepted);
+    return;
+  }
+
+  if (src->buffers_queued < level) {
+    /* The count was restarted with buffers still in the queue. */
+    src->buffers_taken++;
+    return;
+  }
+
+  place = src->buffers_queued - level;
+  if (src->pushing) {
+    if (took_pushing && !src->pushing_repeated)
+      place++;
+    else if (place <= src->buffers_taken)
+      place++;
+    else if (took_pushing && leaky == GST_APP_LEAKY_TYPE_DOWNSTREAM)
+      place++;
+  }
+
+  if (place != src->buffers_taken + 1)
+    GST_DEBUG_OBJECT (src, "Buffer %" G_GUINT64_FORMAT " follows buffer %"
+        G_GUINT64_FORMAT, place, src->buffers_taken);
+  src->buffers_taken = place;
+#else
+  src->buffers_taken++;
+#endif
+}
+
+/* Counts the buffer of a push that has returned. Called with
+ * serial_events_lock held, by the thread that pushed. */
+static void
+gst_inter_pipe_src_count_queued_buffer (GstInterPipeSrc * src,
+    gboolean flushed)
+{
+#if GST_CHECK_VERSION (1, 20, 0)
+  if (flushed) {
+    /* A flush went by while the push was under way and has counted what was
+     * queued as gone. The buffer counts only if it came after: it is in the
+     * queue now, or create() has taken it. */
+    guint64 present = src->buffers_taken +
+        gst_app_src_get_current_level_buffers (GST_APP_SRC (src));
+
+    if (present > src->buffers_queued)
+      src->buffers_queued = present;
+    return;
+  }
+#endif
+
+  src->buffers_queued++;
+}
+
+/* A flush sent to the element empties the appsrc queue. Every buffer counted
+ * as queued is gone with it, so the next one taken follows them all. Without
+ * this a buffer taken right after the flush, before its push has returned,
+ * could not be told from the last one queued before the flush. */
+static gboolean
+gst_inter_pipe_src_send_event (GstElement * element, GstEvent * event)
+{
+  GstInterPipeSrc *src = GST_INTER_PIPE_SRC (element);
+  GstPad *srcpad = GST_INTER_PIPE_SRC_PAD (src);
+  gboolean ret;
+
+  if (GST_EVENT_TYPE (event) != GST_EVENT_FLUSH_STOP)
+    return GST_ELEMENT_CLASS (gst_inter_pipe_src_parent_class)->send_event
+        (element, event);
+
+  /* The base class takes the stream lock to stop the flush. Take it from
+   * here on, so that create() is not between taking a buffer and placing
+   * it, and takes none before this is done. */
+  GST_PAD_STREAM_LOCK (srcpad);
+
+  g_mutex_lock (&src->serial_events_lock);
+  src->buffers_taken = MAX (src->buffers_taken, src->buffers_queued);
+  src->flushes++;
+  g_mutex_unlock (&src->serial_events_lock);
+
+  ret = GST_ELEMENT_CLASS (gst_inter_pipe_src_parent_class)->send_event
+      (element, event);
+
+#if GST_CHECK_VERSION (1, 20, 0)
+  /* The queue was emptied some time after the count above, and a push that
+   * had queued its buffer before the flush may have counted it in between.
+   * Whatever is counted by now and is not in the queue is gone as well. */
+  g_mutex_lock (&src->serial_events_lock);
+  {
+    GstAppSrc *appsrc = GST_APP_SRC (src);
+    guint64 level = gst_app_src_get_current_level_buffers (appsrc);
+
+    if (gst_app_src_get_leaky_type (appsrc) == GST_APP_LEAKY_TYPE_UPSTREAM)
+      gst_inter_pipe_src_forget_refused_buffers (src,
+          src->buffers_taken + level);
+    else if (src->buffers_queued >= level)
+      src->buffers_taken = MAX (src->buffers_taken,
+          src->buffers_queued - level);
+  }
+  g_mutex_unlock (&src->serial_events_lock);
+#endif
+
+  GST_PAD_STREAM_UNLOCK (srcpad);
+
+  return ret;
+}
+
 static GstFlowReturn
 gst_inter_pipe_src_create (GstBaseSrc * base, guint64 offset, guint size,
     GstBuffer ** buf)
@@ -791,7 +1081,7 @@ gst_inter_pipe_src_create (GstBaseSrc * base, guint64 offset, guint size,
    * queued buffers). Decide and dequeue under the lock, but push downstream
    * after releasing it so the lock is never held across gst_pad_push_event. */
   g_mutex_lock (&src->serial_events_lock);
-  src->buffers_taken++;
+  gst_inter_pipe_src_place_taken_buffer (src, *buf);
   while (!g_queue_is_empty (src->pending_serial_events)) {
     GstInterPipeSrcSerialEvent *head =
         g_queue_peek_head (src->pending_serial_events);
@@ -1013,6 +1303,7 @@ gst_inter_pipe_src_push_buffer (GstInterPipeIListener * iface,
   GstAppSrc *appsrc;
   GstFlowReturn ret;
   guint64 srcbasetime;
+  guint flushes;
 
   src = GST_INTER_PIPE_SRC (iface);
   appsrc = GST_APP_SRC (src);
@@ -1094,15 +1385,41 @@ gst_inter_pipe_src_push_buffer (GstInterPipeIListener * iface,
     }
   }
 
+  /* The push hands the buffer over, and create() can take it out of the queue
+   * before this thread gets to count it. Leave word that a push is under
+   * way, and of its buffer, for create() to place what it takes by.
+   *
+   * The lock is not held across the push. The push can wait for room in the
+   * queue, which create() makes, and it runs the application's handlers of
+   * the queue's signals, which can flush the element. */
+  g_mutex_lock (&src->serial_events_lock);
+  src->pushing = TRUE;
+  gst_inter_pipe_src_identify_buffer (buffer, &src->pushing_id);
+  /* By the memory alone. The timestamps of a buffer sent again need not be
+   * what they were a push ago: the base class gives the first buffer after a
+   * live element starts playing a timestamp if it has none, and writes it to
+   * the buffer the producer still holds. Taking two buffers for the same
+   * when they are not only costs the certainty, as it does for buffers
+   * without memory, which all count as the same. Taking them for different
+   * when they are the same misplaces every event from there on. */
+  src->pushing_repeated = src->pushing_id.memory == src->queued_id.memory;
+  flushes = src->flushes;
+  g_mutex_unlock (&src->serial_events_lock);
+
   ret = gst_app_src_push_buffer (appsrc, buffer);
-  if (ret != GST_FLOW_OK)
-    return FALSE;
 
   /* push_event runs on this same thread, so an event the node forwards after
    * this buffer is queued after this count and placed after the buffer. */
   g_mutex_lock (&src->serial_events_lock);
-  src->buffers_queued++;
+  src->pushing = FALSE;
+  if (ret == GST_FLOW_OK) {
+    src->queued_id = src->pushing_id;
+    gst_inter_pipe_src_count_queued_buffer (src, flushes != src->flushes);
+  }
   g_mutex_unlock (&src->serial_events_lock);
+
+  if (ret != GST_FLOW_OK)
+    return FALSE;
 out:
   return TRUE;
 
