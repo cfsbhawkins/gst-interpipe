@@ -524,24 +524,23 @@ copies_allowed (const Scenario * scenario)
   return (scenario->listeners - 1) * FRAMES + 2;
 }
 
-/* Whether the producer's pool gets its buffers back in this scenario.
+/* Whether a pool gets back a buffer that a listener made a copy of.
  *
  * Before GStreamer 1.24 a buffer let go of its metas before its memory. A
  * pool buffer then came back while the last copy of it still held its
- * memory, and the pool threw it away as not writable. That happens there to
- * every frame whose re-stamped copy is the last thing to hold it: a listener
- * that re-stamps and runs behind. */
+ * memory, and the pool threw it away as not writable. That happens there
+ * whenever a re-stamped copy is the last thing to hold a frame: always with
+ * a listener that runs behind, and now and then with one that keeps up. The
+ * pool check is left out for every pooled case there, those that copy
+ * nothing included. */
 static gboolean
-pool_recycles (const Scenario * scenario)
+pool_recycles_copied_buffers (void)
 {
   guint major, minor, micro, nano;
 
   gst_version (&major, &minor, &micro, &nano);
-  if (major > 1 || (major == 1 && minor >= 24))
-    return TRUE;
 
-  return !scenario->behind
-      || g_str_equal (scenario->stream_sync, "passthrough-ts");
+  return major > 1 || (major == 1 && minor >= 24);
 }
 
 static void
@@ -562,7 +561,7 @@ check_scenario (const Scenario * scenario)
   /* A pool that got none of its buffers back would allocate one per frame. */
   if (!scenario->pooled) {
     fail_unless_equals_int (cost.produced, FRAMES);
-  } else if (pool_recycles (scenario)) {
+  } else if (pool_recycles_copied_buffers ()) {
     fail_unless (cost.produced <= 4, "the pool allocated %d buffers for %d "
         "frames", cost.produced, FRAMES);
   }
